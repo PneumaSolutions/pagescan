@@ -243,7 +243,7 @@ file came from, remove the quarantine flag with
 
 ## QA checklist
 
-Please report results with your OS version and scanner model.
+Please report results with your OS version and scanner model. Pneuma's full release QA plan, with test cases and release gates, is in [docs/qa-plan.md](docs/qa-plan.md).
 
 - [ ] `list` finds a USB scanner (Windows, macOS)
 - [ ] `list` finds a network/eSCL scanner (Windows: done; macOS)

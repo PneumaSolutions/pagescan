@@ -1,0 +1,1147 @@
+# pagescan release QA: test cases, environments, charters and roster.
+# Human guide: docs/qa-plan.md. Assignments: python3 docs/qa/assign.py --release X.
+#
+# Fields map to Ops Hub (qa-hub) test cases:
+#   key -> Test key (pattern ^[A-Z][A-Z0-9_-]*$), title -> Title,
+#   component -> Component (create under product "pagescan"), objective -> Objective,
+#   preconditions -> Prerequisites, steps[].action / steps[].expected -> structured steps,
+#   expected -> Overall expected outcome. Ops Hub has no priority field: priority
+#   decides suite membership (see suites below). run_on -> variant coverage
+#   (each entry is one required combination). evidence goes into Prerequisites
+#   under "Evidence to record" until Ops Hub has a field for it.
+# owner: tester (default; assign.py spreads these), dev (Nova or a developer),
+#   release-manager (Matt, or whoever cuts and signs the release).
+# automated: manual (a person runs it), partial (CI covers part), ci (CI only;
+#   the QA lead checks the CI run instead of running it by hand).
+# Commands use the setup snippets in docs/qa-plan.md ("Setup on each machine"):
+#   $dev / $dev (PowerShell) or "$dev" (macOS zsh) is a scanner id from list.
+
+schema: pneuma-qa/1
+product:
+  name: pagescan
+  slug: pagescan
+  repo: PneumaSolutions/pagescan
+  protocol_version: 1
+
+components:
+  - {slug: cli-contract, name: CLI contract, description: "Arguments, JSON output, exit codes, error wording (docs/protocol.md)."}
+  - {slug: listing, name: Listing, description: "pagescan list: discovery, sources, deadlines, duplicates."}
+  - {slug: scanning, name: Scanning, description: "Flatbed, feeder, duplex, DPI, color, sources, both platforms."}
+  - {slug: output, name: Output files, description: "PNG, JPEG, PDF, naming, never overwrite, partial saves."}
+  - {slug: robustness, name: Cancel, timeouts and limits, description: "Cancel, timeout, hung drivers, watchdog, memory caps."}
+  - {slug: macos, name: macOS, description: "ImageCaptureCore backend, permissions, temp folder, universal binary."}
+  - {slug: library, name: Rust library, description: "Library API from README."}
+  - {slug: release, name: Release and signing, description: "Artifacts, checksums, Authenticode, Developer ID, notarization."}
+
+suites:
+  - name: pagescan release gate
+    description: Every P1 case. All must pass on every required environment before signing.
+    rule: priority == P1
+  - name: pagescan full regression
+    description: P1 and P2. P2 failures need a written waiver from Mike in the sign-off.
+    rule: priority in [P1, P2]
+  - name: pagescan extended
+    description: P3. Run when time allows, or when the release touches the area.
+    rule: priority == P3
+  - name: pagescan signed-build check
+    description: Run on the signed artifacts after signing, before the release is published.
+    rule: component == release
+
+# Environment matrix. Tags on roster machines must match these words.
+environments:
+  dimensions:
+    os: [windows, macos]
+    arch: [x64, arm64, intel]          # macos arm64 = Apple silicon, macos intel = Intel Mac
+    connection: [usb, escl, bonjour]   # escl = Windows built-in eSCL driver; bonjour = macOS network
+    source: [flatbed, feeder, duplex]
+  gate_matrix:
+    - "windows x64 usb flatbed"
+    - "windows x64 escl flatbed"
+    - "windows arm64"
+    - "macos arm64 usb"
+    - "macos arm64 bonjour"
+    - "macos intel"
+    - "windows feeder duplex"
+    - "macos feeder duplex"
+  os_versions:
+    windows: ["Windows 11 24H2 or later", "Windows 10 22H2 (best effort, P2 only)"]
+    macos: ["macOS 26", "macOS 15", "macOS 14 (best effort)"]
+
+rotation:
+  charters_per_tester: 2
+  seed_format: "pagescan@{version}"
+
+# Testers and their machines. Shawn and Jack: confirm or correct your machines and
+# scanners (tags), then commit. Tags drive assign.py.
+roster:
+  - id: shawn
+    name: Shawn Bever
+    role: QA lead
+    capacity: 1.0
+    machines:
+      - {id: shawn-win, label: "Shawn's Windows PC (confirm model and scanner)", tags: "windows x64 usb flatbed jaws nvda"}
+      - {id: shawn-mac, label: "Shawn's Mac (confirm chip and scanner)", tags: "macos arm64 usb flatbed voiceover"}
+  - id: jack
+    name: Jack Falejczyk
+    role: QA (part-time)
+    capacity: 0.5
+    machines:
+      - {id: jack-win, label: "Jack's Windows PC (confirm model and scanner)", tags: "windows x64 usb flatbed jaws nvda"}
+      - {id: jack-mac, label: "Jack's Mac (confirm chip and scanner)", tags: "macos intel usb flatbed voiceover"}
+  - id: mike
+    name: Mike Calvo
+    role: CEO, JAWS power user
+    capacity: 0.3
+    machines:
+      - {id: mike-hp, label: "HP OmniBook Ultra 14t + HP Color LaserJet Pro MFP 3301 (network eSCL, feeder, duplex)", tags: "windows x64 escl flatbed feeder duplex jaws"}
+
+cases:
+  # ---------------------------------------------------------------- CLI contract
+  - key: PS-CLI-001
+    title: Version and help print plain text and exit 0
+    component: cli-contract
+    area: cli
+    priority: P1
+    automated: partial
+    run_on: ["windows", "macos"]
+    objective: --version and --help work and report the release version.
+    preconditions: The release build under test is on the PATH or in the current folder.
+    steps:
+      - action: "Run: pagescan --version, then check the exit code (PowerShell: $LASTEXITCODE, macOS: echo $?)."
+        expected: "One line such as \"pagescan 0.1.0\". The version matches the release being tested. Exit code 0."
+      - action: "Run: pagescan --help"
+        expected: "Plain text listing list, scan and every option in docs/protocol.md. Exit code 0."
+    expected: Both commands print text, exit 0, and the version is the release under test.
+    evidence: [version line, exit codes]
+
+  - key: PS-CLI-002
+    title: Missing required arguments give one JSON line and exit 2
+    component: cli-contract
+    area: cli
+    priority: P1
+    automated: partial
+    run_on: ["windows", "macos"]
+    objective: Argument errors still follow the one-JSON-object rule.
+    preconditions: None.
+    steps:
+      - action: "Run: pagescan scan --out scans"
+        expected: "Exactly one line: {\"ok\":false,\"error\":\"--device is required. ...\"}. Exit code 2. The error is a full sentence that reads well aloud."
+      - action: "Run: pagescan scan --device x"
+        expected: "One JSON line, ok false, error says --out is required. Exit code 2."
+      - action: "Run: pagescan frobnicate"
+        expected: "One JSON line, ok false, error names the unknown command. Exit code 2."
+    expected: Each run prints exactly one JSON object on stdout and exits 2.
+    evidence: [the three output lines, exit codes]
+
+  - key: PS-CLI-003
+    title: Invalid option values are rejected before scanning
+    component: cli-contract
+    area: cli
+    priority: P1
+    automated: partial
+    run_on: ["any"]
+    objective: Out-of-range DPI, format and timeout values fail fast with exit 2.
+    preconditions: $dev set to a real scanner id.
+    steps:
+      - action: "Run scan with --dpi 49, then --dpi 1201, then --dpi abc (add --device $dev --out scans each time)."
+        expected: "Each prints one JSON line, ok false, exit code 2, and the scanner does not start."
+      - action: "Run scan with --format tiff."
+        expected: "Exit 2, error lists png, jpeg and pdf."
+      - action: "Run scan with --timeout 86401, then --timeout 99999999999999999999."
+        expected: "Exit 2 with a readable error both times. No crash, no stack trace, still one JSON line."
+    expected: Bad values never reach the scanner and never crash the tool.
+    evidence: [output lines, exit codes]
+
+  - key: PS-CLI-004
+    title: Unsafe or invalid --prefix values are refused
+    component: cli-contract
+    area: cli
+    priority: P2
+    automated: partial
+    run_on: ["windows", "macos"]
+    objective: The prefix cannot escape the output folder or name a Windows device.
+    preconditions: $dev set.
+    steps:
+      - action: "Run scan with --prefix CON, then NUL, then a/b, then .., then \"name.\" (ends with a dot), then a 101-character name."
+        expected: "Each is an argument error: one JSON line, ok false, exit 2. No file is created anywhere."
+      - action: "Run scan with --prefix \"Résumé page\" on a flatbed."
+        expected: "Scan succeeds and the file is named Résumé page.png (or -001 for multi-page formats)."
+    expected: Only valid prefixes are accepted; accented names work.
+    evidence: [output lines, folder listing]
+
+  - key: PS-CLI-005
+    title: Error messages are complete sentences that read well with a screen reader
+    component: cli-contract
+    area: cli
+    priority: P2
+    automated: manual
+    run_on: ["windows jaws", "macos voiceover"]
+    objective: Every error a tester meets during the cycle is clear when spoken.
+    preconditions: Done at the end of the cycle, using errors collected from other cases.
+    steps:
+      - action: "Read each error string you collected this cycle with your screen reader, in the console and after pretty-printing."
+        expected: "Each is a complete sentence, says what happened and what to do, contains no raw HRESULT text or code jargon, and has no characters the screen reader spells out oddly."
+    expected: No error message needs a developer to interpret it.
+    evidence: [list of any messages you would reword, with suggested wording]
+
+  - key: PS-CLI-006
+    title: Unknown device id gives a scanner error, exit 1
+    component: cli-contract
+    area: cli
+    priority: P1
+    automated: manual
+    run_on: ["windows", "macos"]
+    objective: A stale or wrong device id fails cleanly.
+    preconditions: None.
+    steps:
+      - action: "Run: pagescan scan --device not-a-real-id --out scans"
+        expected: "One JSON line with ok false, pages 0, files [], a readable error that suggests running list. Exit code 1. On macOS it finishes within about 15 seconds."
+    expected: Clean failure, exit 1.
+    evidence: [output line, exit code, seconds taken]
+
+  - key: PS-CLI-007
+    title: Output shape matches docs/protocol.md exactly
+    component: cli-contract
+    area: cli
+    priority: P1
+    automated: manual
+    run_on: ["windows", "macos"]
+    objective: Field names and types are the protocol contract that QUILL and other clients rely on.
+    preconditions: One successful list and one successful scan output saved from other cases.
+    steps:
+      - action: "Pretty-print the saved list output and compare with the list schema in docs/protocol.md."
+        expected: "Fields ok, scanners[].id, name, sources[].id, kind (flatbed or feeder), duplex (true or false). error only when sources could not be read. No renamed or missing fields."
+      - action: "Pretty-print the saved scan output and compare with the scan schema."
+        expected: "Fields ok, pages, files, format, dpi, color, error, hresult with the documented types. hresult is null on macOS."
+      - action: "Check that stdout held exactly one line (PowerShell: (pagescan list | Measure-Object -Line).Lines)."
+        expected: "1."
+    expected: Output matches protocol version 1.
+    evidence: [both JSON outputs]
+
+  # ---------------------------------------------------------------- Listing
+  - key: PS-LIST-001
+    title: list finds a USB scanner with its flatbed
+    component: listing
+    area: list
+    priority: P1
+    automated: manual
+    run_on: ["windows x64 usb", "windows arm64", "macos arm64 usb", "macos intel"]
+    objective: USB scanners are discovered on every platform.
+    preconditions: A USB scanner is connected, powered on, and seen by Windows Scan or macOS Image Capture.
+    steps:
+      - action: "Run: pagescan list, and pretty-print it."
+        expected: "ok true. The scanner appears once, with a recognizable name and at least one source of kind flatbed (or feeder for a sheet-fed scanner). Finishes within 10 seconds on Windows, about 3 to 10 seconds on macOS."
+      - action: "Compare with what Windows Scan or Image Capture shows."
+        expected: "Same scanners, same sources."
+    expected: The scanner and its sources are listed correctly.
+    evidence: [list output, scanner model, OS version, seconds taken]
+
+  - key: PS-LIST-002
+    title: list finds a network scanner (eSCL on Windows, Bonjour on macOS)
+    component: listing
+    area: list
+    priority: P1
+    automated: manual
+    run_on: ["windows x64 escl", "macos arm64 bonjour"]
+    objective: Network and AirScan scanners are discovered.
+    preconditions: A network scanner on the same network, listed under Printers and scanners (Windows) or in Image Capture (macOS).
+    steps:
+      - action: "Run: pagescan list"
+        expected: "ok true. The network scanner is listed once with its sources. Windows ids start with SWD\\Escl\\ for the built-in driver."
+      - action: "Run list two more times."
+        expected: "The same scanner and id each time."
+    expected: The network scanner is found reliably.
+    evidence: [list outputs, scanner model]
+
+  - key: PS-LIST-003
+    title: No scanners gives an empty list, not an error
+    component: listing
+    area: list
+    priority: P1
+    automated: manual
+    run_on: ["windows", "macos"]
+    objective: An empty system is a normal result.
+    preconditions: Unplug USB scanners and turn off Wi-Fi or Ethernet (or use a machine with no scanners).
+    steps:
+      - action: "Run: pagescan list, and check the exit code."
+        expected: "{\"ok\":true,\"scanners\":[]}, exit code 0, finishes within about 15 seconds."
+    expected: Empty list, exit 0.
+    evidence: [output line, exit code]
+
+  - key: PS-LIST-004
+    title: Feeder and duplex are reported correctly
+    component: listing
+    area: list
+    priority: P1
+    automated: manual
+    run_on: ["windows feeder duplex", "macos feeder duplex"]
+    objective: Clients can offer feeder and two-sided options only when they exist.
+    preconditions: A scanner with a document feeder that can scan both sides.
+    steps:
+      - action: "Run: pagescan list, and pretty-print it."
+        expected: "Sources include one of kind flatbed with duplex false and one of kind feeder with duplex true. On macOS the source ids are flatbed and feeder."
+    expected: Sources and duplex flags match the hardware.
+    evidence: [list output, scanner model and its spec sheet duplex claim]
+
+  - key: PS-LIST-005
+    title: A network scanner seen through two drivers is listed once (Windows)
+    component: listing
+    area: duplicates
+    priority: P2
+    automated: manual
+    run_on: ["windows x64 escl"]
+    objective: The eSCL plus vendor WIA driver duplicate is merged.
+    preconditions: The vendor's full driver is installed for a network MFP that Windows also sees through eSCL (Mike's HP 3301 with HP's driver is the known case).
+    steps:
+      - action: "Run: pagescan list five times, about 10 seconds apart."
+        expected: "The scanner appears once every time. When both drivers answer, the SWD\\Escl\\ entry is the one kept."
+      - action: "Run list with PAGESCAN_DEBUG=1 set (PowerShell: $env:PAGESCAN_DEBUG=1)."
+        expected: "stderr shows lines starting with pagescan: describing both devices; stdout still shows one entry."
+    expected: One physical scanner, one entry.
+    evidence: [list outputs, debug stderr]
+
+  - key: PS-LIST-006
+    title: An installed but unreachable scanner does not hang list
+    component: listing
+    area: hung-driver
+    priority: P1
+    automated: manual
+    run_on: ["windows", "macos"]
+    objective: list always finishes, even when a scanner is off or gone.
+    preconditions: A scanner that has been used on this machine.
+    steps:
+      - action: "Turn the scanner off (or unplug its network cable). Wait one minute. Run: pagescan list, timing it."
+        expected: "Finishes within about 25 seconds. The scanner is either missing, or listed with sources [] and an error such as \"The scanner driver did not respond.\" Other scanners are unaffected."
+      - action: "Turn the scanner back on, wait for it to be ready, run list again."
+        expected: "Listed normally with its sources."
+    expected: No hang; recovery after the scanner returns.
+    evidence: [both outputs, seconds taken]
+
+  - key: PS-LIST-007
+    title: Simulated hung driver (debug build) is cut off at the deadline
+    component: listing
+    area: hung-driver
+    priority: P2
+    automated: manual
+    owner: dev
+    run_on: ["windows"]
+    objective: The 8-second per-device deadline and the forced exit work.
+    preconditions: A debug build (cargo build, not --release) and at least one scanner listed.
+    steps:
+      - action: "Set PAGESCAN_TEST_HANG to part of the scanner's id (PowerShell: $env:PAGESCAN_TEST_HANG='Escl'). Run target\\debug\\pagescan list, timing it."
+        expected: "Finishes in about 8 to 10 seconds. That scanner has sources [] and an error saying the driver did not respond. The process exits (the prompt comes back)."
+      - action: "Remove the variable and run list again."
+        expected: "Normal listing."
+    expected: A stuck driver costs about 8 seconds, never minutes.
+    evidence: [output, seconds taken]
+
+  - key: PS-LIST-008
+    title: Device ids are stable across runs and restarts
+    component: listing
+    area: list
+    priority: P2
+    automated: manual
+    run_on: ["windows", "macos"]
+    objective: Clients can save a device id.
+    preconditions: A scanner listed.
+    steps:
+      - action: "Save the id from list. Restart the computer and the scanner. Run list again."
+        expected: "Same id (except the documented Windows duplicate case, where the eSCL id is kept)."
+      - action: "Scan with the saved id."
+        expected: "Scan works."
+    expected: Ids survive restarts.
+    evidence: [ids before and after]
+
+  - key: PS-LIST-009
+    title: macOS Local Network permission for network scanners
+    component: macos
+    area: macos-permissions
+    priority: P2
+    automated: manual
+    run_on: ["macos arm64 bonjour"]
+    objective: The README guidance for Local Network privacy is accurate.
+    preconditions: macOS 15 or later, a Bonjour network scanner, Terminal (or the host app) not yet asked about Local Network.
+    steps:
+      - action: "Run: pagescan list from Terminal."
+        expected: "Either the network scanner is listed, or macOS asks to allow Terminal to find devices on the local network. Note which."
+      - action: "In System Settings, Privacy and Security, Local Network, turn Terminal off. Run list again."
+        expected: "The network scanner is missing, USB scanners are still listed, ok is true, no crash."
+      - action: "Turn Terminal back on and run list."
+        expected: "Network scanner listed."
+    expected: Behavior matches the README troubleshooting section.
+    evidence: [outputs, macOS version, any prompt text]
+
+  # ---------------------------------------------------------------- Scanning
+  - key: PS-SCAN-001
+    title: Flatbed scan with all defaults
+    component: scanning
+    area: scan
+    priority: P1
+    automated: manual
+    run_on: ["windows x64 usb flatbed", "windows x64 escl flatbed", "windows arm64", "macos arm64 usb", "macos arm64 bonjour", "macos intel"]
+    objective: The simplest scan works everywhere.
+    preconditions: A letter or A4 page with printed text face down on the glass. $dev set.
+    steps:
+      - action: "Run: pagescan scan --device $dev --out scans"
+        expected: "ok true, pages 1, one file scans\\scan-YYYYMMDD-HHMMSS.png, format png, dpi 300, color color, error null. Exit 0."
+      - action: "Open the PNG (or OCR it with your screen reader's OCR, or ask a sighted reviewer)."
+        expected: "The whole page is there, upright, not cropped, in color. At 300 DPI a letter page is about 2550 by 3300 pixels (A4 about 2480 by 3508)."
+    expected: A full-page color PNG at 300 DPI.
+    evidence: [result JSON, file size, pixel dimensions, OCR text snippet or reviewer note]
+
+  - key: PS-SCAN-002
+    title: Every format in color and gray
+    component: output
+    area: formats
+    priority: P1
+    automated: manual
+    run_on: ["windows", "macos"]
+    objective: PNG, JPEG and PDF in both color modes open correctly.
+    preconditions: A page with color and text on the glass. $dev set.
+    steps:
+      - action: "Run six scans: --format png, jpeg, pdf, each with --color and with --gray, all with --prefix fmt-<format>-<mode>."
+        expected: "Six results with ok true. Files end in .png, .jpg and .pdf. format and color in the JSON match what was asked."
+      - action: "Open each file (Edge or Preview, or your OCR tool)."
+        expected: "All open without errors. Gray files contain no color (a sighted reviewer or an image tool confirms). The PDF has one page and its page size is the paper size."
+    expected: All six combinations produce valid files in the right mode.
+    evidence: [six result lines, notes per file, reviewer confirmation of gray]
+
+  - key: PS-SCAN-003
+    title: DPI sweep produces the right pixel size
+    component: scanning
+    area: dpi
+    priority: P1
+    automated: manual
+    run_on: ["windows", "macos"]
+    objective: The scanner delivers exactly the requested DPI on both axes.
+    preconditions: $dev set. Note the DPI values the scanner supports (try an odd one first, see PS-SCAN-004).
+    steps:
+      - action: "Scan gray PNG at 150, 300 and 600 DPI (and 75 and 1200 if supported)."
+        expected: "Each ok true. Width and height in pixels are about the bed size in inches times the DPI, on both axes (not stretched)."
+    expected: Pixel dimensions match the DPI.
+    evidence: [result lines, pixel dimensions per DPI]
+
+  - key: PS-SCAN-004
+    title: Unsupported DPI is an error listing supported values
+    component: scanning
+    area: dpi
+    priority: P1
+    automated: manual
+    run_on: ["windows", "macos"]
+    objective: No silent fallback to another resolution.
+    preconditions: $dev set.
+    steps:
+      - action: "Scan with --dpi 333 (or another value the scanner does not support)."
+        expected: "ok false, files [], error \"This scanner source does not support 333 DPI. Supported: ...\" listing real values. Exit code 1."
+      - action: "Scan with one of the listed values."
+        expected: "ok true."
+    expected: Clear refusal, no fallback.
+    evidence: [both result lines]
+
+  - key: PS-SCAN-005
+    title: Source selection (auto, flatbed, feeder, source id)
+    component: scanning
+    area: sources
+    priority: P2
+    automated: manual
+    run_on: ["windows feeder", "macos feeder"]
+    objective: --source picks the right part of the scanner.
+    preconditions: A scanner with flatbed and feeder. One page on the glass, two pages in the feeder.
+    steps:
+      - action: "Scan with no --source."
+        expected: "The flatbed scans (auto prefers the flatbed). 1 page."
+      - action: "Scan with --source feeder."
+        expected: "Both feeder pages scan, 2 pages."
+      - action: "Put pages back. Scan with --source set to the feeder's id from list."
+        expected: "Same as feeder."
+      - action: "Scan with --source flatbed while the glass is empty."
+        expected: "ok true with a blank page (flatbeds cannot detect paper). Not a crash."
+    expected: Each source value does what docs/protocol.md says.
+    evidence: [result lines]
+
+  - key: PS-SCAN-006
+    title: Multi-page feeder scan keeps page order
+    component: scanning
+    area: feeder
+    priority: P1
+    automated: manual
+    run_on: ["windows feeder", "macos feeder"]
+    objective: Feeder scans capture every page in order.
+    preconditions: Five numbered pages (large printed 1 to 5) in the feeder.
+    steps:
+      - action: "Run: pagescan scan --device $dev --source feeder --gray --out scans --prefix feed5"
+        expected: "ok true, pages 5, files feed5-001.png to feed5-005.png in order."
+      - action: "OCR or check each file."
+        expected: "File 001 shows page 1, and so on to 005."
+    expected: All pages, in order.
+    evidence: [result line, page-number check]
+
+  - key: PS-SCAN-007
+    title: Duplex feeder scan
+    component: scanning
+    area: duplex
+    priority: P1
+    automated: manual
+    run_on: ["windows duplex", "macos duplex"]
+    objective: Two-sided scanning returns fronts and backs in reading order.
+    preconditions: Three sheets printed on both sides, numbered 1 to 6 (1 front of sheet one, 2 its back, and so on).
+    steps:
+      - action: "Scan with --source feeder --duplex --format pdf --prefix duplex3"
+        expected: "ok true, pages 6, one file duplex3.pdf."
+      - action: "Check the PDF page order with OCR or a reviewer."
+        expected: "Pages read 1, 2, 3, 4, 5, 6, all upright (backs not upside down)."
+      - action: "Scan with --source flatbed --duplex."
+        expected: "ok false, error \"The selected source does not support two-sided scanning.\" Exit 1."
+    expected: Correct duplex order, clear error on the flatbed.
+    evidence: [result lines, page order notes]
+
+  - key: PS-SCAN-008
+    title: Feeder PDF page size matches the paper (Letter and A4)
+    component: output
+    area: formats
+    priority: P1
+    automated: manual
+    run_on: ["windows feeder", "macos feeder"]
+    objective: The PDF is the right size for printing and OCR.
+    preconditions: Letter pages, and A4 pages if available.
+    steps:
+      - action: "Scan two Letter pages from the feeder to PDF. Open the PDF properties (Edge: document properties; macOS: Preview, Tools, Show Inspector)."
+        expected: "Two pages, each about 8.5 by 11 inches."
+      - action: "Repeat with A4 pages if you have them."
+        expected: "About 210 by 297 mm, or note what the driver delivered."
+    expected: Page size matches the paper or the feeder's document size.
+    evidence: [page sizes]
+
+  - key: PS-SCAN-009
+    title: Empty feeder is a clear error
+    component: scanning
+    area: feeder
+    priority: P1
+    automated: manual
+    run_on: ["windows feeder", "macos feeder"]
+    objective: Users hear what to do when the feeder is empty.
+    preconditions: Feeder empty.
+    steps:
+      - action: "Scan with --source feeder."
+        expected: "ok false, pages 0, error such as \"The document feeder is empty.\" Exit 1. Within 30 seconds."
+    expected: Readable error, no hang.
+    evidence: [result line, seconds]
+
+  - key: PS-SCAN-010
+    title: Paper jam or stop mid-feed keeps finished pages
+    component: robustness
+    area: feeder
+    priority: P1
+    automated: manual
+    run_on: ["windows feeder", "macos feeder"]
+    objective: Partial results are saved and listed.
+    preconditions: Five sheets in the feeder; be ready to open the feeder cover (or put a folded sheet in third place to cause a jam).
+    steps:
+      - action: "Start a feeder scan to PNG. After two pages come out, open the feeder cover."
+        expected: "ok false, pages 2 (or however many finished), files lists exactly those files, error says the scanner reported a jam or problem. Exit 1."
+      - action: "Check the output folder."
+        expected: "Exactly the files listed in files. None extra, none half-written."
+    expected: Finished pages survive a jam.
+    evidence: [result line, folder listing]
+
+  - key: PS-SCAN-011
+    title: Progress lines on stderr
+    component: cli-contract
+    area: progress
+    priority: P2
+    automated: manual
+    run_on: ["windows", "macos"]
+    objective: --progress gives usable progress without breaking stdout.
+    preconditions: Three pages in the feeder (or a flatbed).
+    steps:
+      - action: "Scan with --progress, sending stderr to a file (PowerShell: 2> progress.txt; macOS: 2> progress.txt)."
+        expected: "stdout is still one JSON line. progress.txt has lines like {\"progress\":40} and one {\"page\":N} per page, N counting from 1."
+    expected: Progress is JSON lines on stderr only.
+    evidence: [progress.txt, result line]
+
+  - key: PS-SCAN-012
+    title: Busy network scanner is retried
+    component: scanning
+    area: network
+    priority: P2
+    automated: manual
+    run_on: ["windows escl"]
+    objective: Back-to-back scans on a network scanner do not fail on a 503.
+    preconditions: Network eSCL scanner.
+    steps:
+      - action: "Run two flatbed scans one immediately after the other (PowerShell: run both on one line separated by ;)."
+        expected: "Both succeed, or the second reports \"The scanner is busy. Wait a few seconds and try again.\" after about 15 seconds of retrying. Never a raw HTTP error."
+    expected: Busy is handled gracefully.
+    evidence: [both result lines, seconds]
+
+  - key: PS-SCAN-013
+    title: WIA 1.0 fallback works and is visible in debug output
+    component: scanning
+    area: windows-wia
+    priority: P2
+    automated: manual
+    run_on: ["windows escl"]
+    objective: Devices that only WIA 1.0 can open still scan.
+    preconditions: A network scanner on the built-in eSCL driver.
+    steps:
+      - action: "Set PAGESCAN_DEBUG=1 and scan from the flatbed."
+        expected: "stderr says which interface was used (WIA 2.0 or 1.0). ok true. Record which one."
+    expected: Scan succeeds on whichever interface the device needs.
+    evidence: [debug stderr, result line]
+
+  - key: PS-SCAN-014
+    title: Scanner in use by another program
+    component: scanning
+    area: scan
+    priority: P3
+    automated: manual
+    run_on: ["windows", "macos"]
+    objective: A second user of the scanner gets a clear error.
+    preconditions: Windows Scan or Image Capture available.
+    steps:
+      - action: "Start a 600 DPI scan in Windows Scan or Image Capture, and while it runs start pagescan scan on the same scanner."
+        expected: "pagescan either waits and succeeds, or fails with a readable busy error. No hang beyond the timeout, no crash."
+    expected: Graceful handling.
+    evidence: [result line]
+
+  # ---------------------------------------------------------------- Output
+  - key: PS-OUT-001
+    title: Output folder is created if missing
+    component: output
+    area: files
+    priority: P1
+    automated: manual
+    run_on: ["windows", "macos"]
+    objective: --out works with new nested folders and accented names.
+    preconditions: $dev set.
+    steps:
+      - action: "Scan with --out scans\\new\\Résumé 2026 (macOS: scans/new/Résumé 2026)."
+        expected: "Folders are created, the file is saved there, and files in the JSON shows the full path with the accent intact."
+    expected: Folder created, path reported correctly.
+    evidence: [result line]
+
+  - key: PS-OUT-002
+    title: Existing files are never overwritten
+    component: output
+    area: files
+    priority: P1
+    automated: partial
+    run_on: ["windows", "macos"]
+    objective: A name clash saves nothing and keeps the original.
+    preconditions: $dev set.
+    steps:
+      - action: "Scan with --prefix same. Note the file's size and time."
+        expected: "ok true, same.png saved."
+      - action: "Scan again with --prefix same."
+        expected: "ok false, pages 1, files [], error says the file already exists. Exit 1."
+      - action: "Check same.png."
+        expected: "Unchanged size and time."
+    expected: Nothing is overwritten.
+    evidence: [both result lines, file time before and after]
+
+  - key: PS-OUT-003
+    title: Save failure removes partial files
+    component: output
+    area: files
+    priority: P2
+    automated: manual
+    run_on: ["windows", "macos"]
+    objective: files always lists exactly the files that exist.
+    preconditions: A nearly full USB stick (leave about 5 MB free) or a read-only folder.
+    steps:
+      - action: "Scan five feeder pages (or one 600 DPI color page) to PNG with --out on the nearly full stick."
+        expected: "ok false with a readable disk error. files is [] and the folder has no new or truncated files."
+      - action: "Scan with --out pointing to a read-only folder."
+        expected: "ok false, readable error, no files."
+    expected: No orphan files after a failed save.
+    evidence: [result lines, folder listing]
+
+  - key: PS-OUT-004
+    title: Scanned files are usable with assistive technology
+    component: output
+    area: formats
+    priority: P2
+    automated: manual
+    run_on: ["windows jaws", "macos voiceover"]
+    objective: The output works in the tools blind users actually use.
+    preconditions: A clear printed page.
+    steps:
+      - action: "Scan to PDF at 300 DPI gray. Open it and OCR it with your usual tool (JAWS OCR, Scribe, Accessible Archive, VoiceOver Live Text)."
+        expected: "OCR reads the page text accurately; the image is sharp enough for OCR."
+    expected: Output quality is good enough for OCR.
+    evidence: [tool used, OCR accuracy note]
+
+  # ---------------------------------------------------------------- Robustness
+  - key: PS-ROB-001
+    title: Cancel a flatbed scan from stdin
+    component: robustness
+    area: cancel
+    priority: P1
+    automated: manual
+    run_on: ["windows", "macos"]
+    objective: Typing cancel stops a running scan.
+    preconditions: $dev set. Use 600 DPI color so the scan takes long enough.
+    steps:
+      - action: "Run the scan in the console at --dpi 600 --color. While the scanner is moving, type cancel and press Enter."
+        expected: "Within a few seconds: ok false, error says the scan was cancelled, exit 1. The scanner head returns."
+      - action: "Repeat typing CANCEL with spaces around it."
+        expected: "Also cancels (case and spaces are ignored)."
+      - action: "Run another scan right after."
+        expected: "Works normally."
+    expected: Cancel works and the scanner is usable afterward.
+    evidence: [result lines, seconds from cancel to result]
+
+  - key: PS-ROB-002
+    title: Cancel mid-feeder keeps finished pages
+    component: robustness
+    area: cancel
+    priority: P1
+    automated: manual
+    run_on: ["windows feeder", "macos feeder"]
+    objective: Pages done before cancel are saved.
+    preconditions: Six sheets in the feeder.
+    steps:
+      - action: "Start a feeder scan with --progress. After the second {\"page\":2} line (or two sheets out), type cancel and Enter."
+        expected: "ok false, pages 2 or 3, files lists those pages, error says cancelled."
+    expected: Partial pages saved and listed.
+    evidence: [result line, folder listing]
+
+  - key: PS-ROB-003
+    title: --timeout stops a scan that runs too long
+    component: robustness
+    area: timeout
+    priority: P1
+    automated: manual
+    run_on: ["windows", "macos"]
+    objective: The timeout limits the whole scan.
+    preconditions: $dev set.
+    steps:
+      - action: "Scan at 600 DPI color with --timeout 5, timing it."
+        expected: "ok false with a timeout error within about 5 to 20 seconds (macOS counts device discovery too). Exit 1."
+      - action: "Scan again with no timeout."
+        expected: "Scanner recovered; ok true."
+    expected: Timeout is enforced and the scanner recovers.
+    evidence: [result lines, seconds]
+
+  - key: PS-ROB-004
+    title: Scanner lost mid-scan never hangs the tool
+    component: robustness
+    area: hung-driver
+    priority: P1
+    automated: manual
+    run_on: ["windows usb", "windows escl", "macos usb"]
+    objective: The watchdog prints a result even if the driver stops answering.
+    preconditions: $dev set.
+    steps:
+      - action: "Start a 600 DPI color scan with --timeout 30. Mid-scan, unplug the USB cable (or the scanner's network cable, or power it off)."
+        expected: "A result arrives with ok false and exit code 1 within at most 90 seconds (timeout plus 60). The prompt returns. No dialog box pops up."
+      - action: "Reconnect, wait for the scanner, run list then a scan."
+        expected: "Both work."
+    expected: Never an endless hang.
+    evidence: [result line, seconds, connection type]
+
+  - key: PS-ROB-005
+    title: Ctrl+C leaves no temporary files behind
+    component: robustness
+    area: cancel
+    priority: P2
+    automated: manual
+    run_on: ["windows", "macos"]
+    objective: Interrupting the process does not leak scanned pages in temp folders.
+    preconditions: "Note the contents of the temp folder first (Windows: %TEMP%; macOS: echo $TMPDIR then ls it, look for pagescan folders)."
+    steps:
+      - action: "Start a 600 DPI scan and press Ctrl+C mid-scan."
+        expected: "The process ends."
+      - action: "Check the temp folder again."
+        expected: "No new pagescan folders or .bmp/.png files left over (on macOS none named pagescan-*)."
+    expected: No scanned page left in temp.
+    evidence: [temp folder listing before and after]
+
+  - key: PS-ROB-006
+    title: Per-scan memory cap stops a huge scan cleanly
+    component: robustness
+    area: memory
+    priority: P2
+    automated: partial
+    run_on: ["windows feeder duplex", "macos feeder duplex"]
+    objective: The 4 GB decoded-pages cap stops before the machine runs out of memory and keeps the pages.
+    preconditions: A duplex feeder that holds 25 sheets, 600 DPI support, 16 GB RAM or more. Task Manager or Activity Monitor open.
+    steps:
+      - action: "Load 25 sheets. Scan --source feeder --duplex --dpi 600 --color --format jpeg --progress. Watch pagescan's memory."
+        expected: "The scan stops at about 40 pages with an error about the size limit (or finishes if pages are smaller). Memory peaks near 4 to 5 GB, not more."
+      - action: "Check files."
+        expected: "All captured pages saved and listed."
+    expected: Cap enforced, pages kept, no crash.
+    evidence: [result line, pages, peak memory]
+
+  - key: PS-ROB-007
+    title: Twenty scans in a row
+    component: robustness
+    area: soak
+    priority: P3
+    automated: manual
+    run_on: ["windows", "macos"]
+    objective: No degradation over repeated use, as a screen reader's scan button would do.
+    preconditions: $dev set.
+    steps:
+      - action: "Run 20 flatbed scans in a loop (PowerShell: 1..20 | % { pagescan scan --device $dev --out soak --gray }; zsh: for i in {1..20}; do pagescan scan --device \"$dev\" --out soak --gray; done)."
+        expected: "20 results with ok true and 20 different files (default prefix gets -2 and so on when needed). No slowdown over time."
+    expected: Consistent results.
+    evidence: [count of ok true, any failures]
+
+  # ---------------------------------------------------------------- macOS specifics
+  - key: PS-MAC-001
+    title: Universal binary runs natively on Apple silicon and Intel
+    component: macos
+    area: macos
+    priority: P1
+    automated: manual
+    run_on: ["macos arm64", "macos intel"]
+    objective: One download works on both Mac types without Rosetta.
+    preconditions: The release macOS zip, unzipped.
+    steps:
+      - action: "Run: lipo -archs pagescan"
+        expected: "x86_64 arm64"
+      - action: "Run: pagescan --version on an Apple silicon Mac and on an Intel Mac."
+        expected: "Works on both. On Apple silicon, Activity Monitor's Kind column (or ps -o arch) shows Apple, not Intel, while it runs list."
+    expected: Native on both.
+    evidence: [lipo output, version output on each Mac]
+
+  - key: PS-MAC-002
+    title: Temp scan folder is private and removed
+    component: macos
+    area: macos
+    priority: P2
+    automated: partial
+    run_on: ["macos"]
+    objective: Scanned pages never linger in a readable temp folder.
+    preconditions: $dev set. A second Terminal tab.
+    steps:
+      - action: "Start a 600 DPI scan. In the second tab, run: ls -ld $TMPDIR/.tmp* $TMPDIR/pagescan* 2>/dev/null while it scans."
+        expected: "The scan folder, if visible, has mode drwx------ (0700)."
+      - action: "After the scan, after a cancel, and after a timeout, list again."
+        expected: "No scan folder remains."
+    expected: Private while scanning, gone afterward.
+    evidence: [ls output during and after]
+
+  - key: PS-MAC-003
+    title: Rapid cancel does not crash the macOS backend
+    component: macos
+    area: macos
+    priority: P2
+    automated: manual
+    run_on: ["macos"]
+    objective: Security review item 20 (delegate re-entrancy) does not occur in practice.
+    preconditions: $dev set.
+    steps:
+      - action: "Ten times: start a scan, type cancel within one second of the scanner starting."
+        expected: "Each run ends with a JSON result. No \"abort\", \"panicked\" or crash report (check Console, Crash Reports, for pagescan)."
+    expected: No crash in ten tries.
+    evidence: [count of clean results, any crash report]
+
+  # ---------------------------------------------------------------- Library
+  - key: PS-LIB-001
+    title: README library example builds and scans
+    component: library
+    area: library
+    priority: P2
+    automated: manual
+    owner: dev
+    run_on: ["windows", "macos"]
+    objective: The Rust API in the README is correct.
+    preconditions: Rust 1.88 or newer. A developer or Nova may run this.
+    steps:
+      - action: "Create a new cargo project, add pagescan from the git tag, paste the README example, cargo run."
+        expected: "Builds without changes and saves page-001.png (or similar) in scans."
+    expected: Example works as written.
+    evidence: [cargo output, file list]
+
+  - key: PS-LIB-002
+    title: macOS library refuses calls off the main thread
+    component: library
+    area: library
+    priority: P2
+    automated: manual
+    owner: dev
+    run_on: ["macos"]
+    objective: Wrong-thread use gives an error, not a crash.
+    preconditions: As PS-LIB-001.
+    steps:
+      - action: "Call list_scanners from std::thread::spawn and print the result."
+        expected: "Err with a message about the main thread. No crash."
+    expected: Clean error.
+    evidence: [program output]
+
+  # ---------------------------------------------------------------- Release and signing
+  - key: PS-REL-001
+    title: CI is green on the release commit
+    component: release
+    area: release
+    priority: P1
+    automated: ci
+    owner: release-manager
+    run_on: ["any"]
+    objective: Build, tests, clippy, fmt and cargo-deny pass on all four targets.
+    preconditions: The tag commit is known.
+    steps:
+      - action: "Run: gh run list -R PneumaSolutions/pagescan --commit <sha>"
+        expected: "CI completed, success, for Windows x64, Windows arm64, macOS arm64, macOS x86_64, Rustfmt and cargo-deny."
+    expected: All green.
+    evidence: [CI run link]
+
+  - key: PS-REL-002
+    title: Release artifacts are complete
+    component: release
+    area: release
+    priority: P1
+    automated: manual
+    owner: release-manager
+    run_on: ["any"]
+    objective: The draft release has everything users need.
+    preconditions: The draft GitHub release exists.
+    steps:
+      - action: "List the release assets (gh release view <tag> -R PneumaSolutions/pagescan)."
+        expected: "pagescan-<tag>-windows-x64.zip, -windows-arm64.zip, -macos-universal.zip and SHA256SUMS.txt."
+      - action: "Unzip each."
+        expected: "Each holds the executable, README.md, LICENSE, CHANGELOG.md and THIRD-PARTY-LICENSES.html."
+    expected: Three zips plus checksums, each complete.
+    evidence: [asset list, zip contents]
+
+  - key: PS-REL-003
+    title: Checksums match the signed artifacts
+    component: release
+    area: checksums
+    priority: P1
+    automated: manual
+    run_on: ["windows", "macos"]
+    objective: SHA256SUMS.txt describes exactly the files users download (after signing).
+    preconditions: All assets downloaded to one folder, from the release page, after signing.
+    steps:
+      - action: "macOS: run shasum -a 256 -c SHA256SUMS.txt in that folder."
+        expected: "Every line ends in OK."
+      - action: "Windows: Get-FileHash *.zip -Algorithm SHA256 and compare each hash with SHA256SUMS.txt (case does not matter)."
+        expected: "All match."
+    expected: Checksums verify on both platforms.
+    evidence: [command output]
+
+  - key: PS-REL-004
+    title: Windows executables are Authenticode-signed by Pneuma
+    component: release
+    area: signing
+    priority: P1
+    automated: manual
+    run_on: ["windows x64", "windows arm64"]
+    objective: Both Windows binaries carry a valid, timestamped Pneuma signature.
+    preconditions: Released x64 and arm64 zips unzipped. Windows SDK signtool optional.
+    steps:
+      - action: "PowerShell: Get-AuthenticodeSignature .\\pagescan.exe | Format-List"
+        expected: "Status Valid. SignerCertificate subject contains Pneuma Solutions. TimeStamperCertificate is present."
+      - action: "Optional: signtool verify /pa /v pagescan.exe"
+        expected: "Successfully verified, with a timestamp."
+      - action: "Right-click the exe, Properties, Digital Signatures tab."
+        expected: "One signature, Pneuma Solutions, SHA256."
+    expected: Valid, timestamped Pneuma signature on x64 and arm64.
+    evidence: [Get-AuthenticodeSignature output]
+
+  - key: PS-REL-005
+    title: SmartScreen and Defender accept the download
+    component: release
+    area: signing
+    priority: P2
+    automated: manual
+    run_on: ["windows x64"]
+    objective: First-run experience for a screen reader user downloading with Edge.
+    preconditions: Defender on. Download the zip with Edge from the release page.
+    steps:
+      - action: "Download, extract with Extract All, run pagescan --version from a console."
+        expected: "No Defender detection. No SmartScreen block (a new certificate may show a reputation warning in Edge at first; record the exact wording)."
+    expected: No blocks; warnings recorded.
+    evidence: [any warning text]
+
+  - key: PS-REL-006
+    title: macOS binary is Developer ID signed with hardened runtime
+    component: release
+    area: signing
+    priority: P1
+    automated: manual
+    run_on: ["macos"]
+    objective: The signature is Pneuma's Developer ID, suitable for notarization.
+    preconditions: Released macOS zip unzipped.
+    steps:
+      - action: "Run: codesign --verify --strict --verbose=2 pagescan"
+        expected: "valid on disk, satisfies its Designated Requirement."
+      - action: "Run: codesign -dvv pagescan"
+        expected: "Authority=Developer ID Application: Pneuma Solutions (TEAMID), a Timestamp line, flags include runtime, and both architectures are signed (repeat with --arch x86_64 and --arch arm64)."
+    expected: Developer ID, timestamped, hardened runtime.
+    evidence: [codesign output]
+
+  - key: PS-REL-007
+    title: macOS notarization and Gatekeeper on a quarantined download
+    component: release
+    area: notarization
+    priority: P1
+    automated: manual
+    run_on: ["macos arm64", "macos intel"]
+    objective: A user who downloads with Safari can run pagescan without bypassing Gatekeeper.
+    preconditions: Download the macOS zip with Safari (so it is quarantined). Do not remove the quarantine flag. Internet on.
+    steps:
+      - action: "Unzip in Finder. Run: xattr -l pagescan"
+        expected: "com.apple.quarantine is present (proves this is a real first-run test)."
+      - action: "Run: spctl --assess --type open --context context:primary-signature -vv pagescan"
+        expected: "accepted, source=Notarized Developer ID."
+      - action: "Run: ./pagescan --version"
+        expected: "Prints the version. No \"cannot be opened\" or \"developer cannot be verified\" dialog."
+    expected: Notarized; runs straight from a quarantined download.
+    evidence: [xattr, spctl output, any dialog text]
+
+  - key: PS-REL-008
+    title: Signed builds pass a hardware smoke test
+    component: release
+    area: release
+    priority: P1
+    automated: manual
+    run_on: ["windows x64", "windows arm64", "macos arm64", "macos intel"]
+    objective: Signing did not break the binaries.
+    preconditions: The signed release artifacts, not a local build.
+    steps:
+      - action: "Run list, then one flatbed gray PDF scan at 300 DPI (feeder if no flatbed)."
+        expected: "Both ok true; the PDF opens."
+    expected: Signed binaries work.
+    evidence: [result lines, artifact name]
+
+  - key: PS-REL-009
+    title: Version, changelog and README status match the release
+    component: release
+    area: release
+    priority: P1
+    automated: manual
+    owner: release-manager
+    run_on: ["any"]
+    objective: Public docs say what was really tested.
+    preconditions: QA results for this cycle are recorded.
+    steps:
+      - action: "Compare pagescan --version, the tag, Cargo.toml version and the CHANGELOG heading."
+        expected: "All the same; CHANGELOG has a release date instead of Unreleased."
+      - action: "Read the README Status table and CHANGELOG Tested section."
+        expected: "They list exactly the platforms, connections and sources that passed this cycle. Untested items still say not tested. The draft release notes do not claim more."
+    expected: Docs match evidence.
+    evidence: [diff or notes]
+
+  - key: PS-REL-010
+    title: Repository is ready to go public (first public release only)
+    component: release
+    area: release
+    priority: P1
+    automated: manual
+    owner: release-manager
+    run_on: ["any"]
+    objective: Open items in docs/decisions.md are closed before the repo becomes public.
+    preconditions: Repository admin access (Mike or Matt).
+    steps:
+      - action: "Check Settings, Code security: private vulnerability reporting."
+        expected: "On (SECURITY.md relies on it)."
+      - action: "Check branch protection on main."
+        expected: "Requires the CI checks."
+      - action: "Check the signing secrets are in a protected release environment with required reviewers."
+        expected: "Yes, used only on v* tags."
+    expected: All three done.
+    evidence: [screenshot or admin note]
+
+charters:
+  - id: PS-CH-01
+    title: Your own scanner, your own way
+    mission: Explore pagescan with the scanner you actually own, the way your screen reader software would call it, to find anything that differs from docs/protocol.md.
+    areas: [scan, list]
+    needs: ""
+    risk: high
+    timebox_minutes: 60
+    ideas: [every source your scanner has, odd paper sizes, receipts, photos, thick books on the glass]
+  - id: PS-CH-02
+    title: macOS first contact
+    mission: Explore the macOS backend on real hardware (it has never run on a scanner before 0.1.0) to find hangs, crashes, wrong sources and wrong page sizes.
+    areas: [macos, scan, list]
+    needs: "macos"
+    risk: high
+    timebox_minutes: 90
+    vary: {connection: [usb, bonjour]}
+    ideas: [sleep and wake the Mac between scans, unplug mid-list, two scanners at once, Image Capture open at the same time]
+  - id: PS-CH-03
+    title: Feeder torture
+    mission: Explore feeder and duplex scans with mixed paper to find lost, duplicated or misordered pages.
+    areas: [feeder, duplex]
+    needs: "feeder"
+    risk: high
+    timebox_minutes: 60
+    ideas: [mixed sizes, a stapled set, one sheet, 30 sheets, thin paper, jams on purpose, cover opened mid-scan]
+  - id: PS-CH-04
+    title: Cancel and timeout at every moment
+    mission: Explore cancel and --timeout at different moments (before the scanner moves, mid-page, between feeder pages, during saving) to find lost cancels, hangs and orphan files.
+    areas: [cancel, timeout]
+    needs: ""
+    risk: high
+    timebox_minutes: 45
+    ideas: [cancel in the first second (known issue 18), cancel twice, timeout 1, timeout during macOS discovery]
+  - id: PS-CH-05
+    title: Hostile network conditions
+    mission: Explore network scanners on poor networks (Wi-Fi far from the router, VPN on, scanner asleep, IP change) to find hangs and confusing errors.
+    areas: [network, hung-driver, list]
+    needs: "escl"
+    risk: normal
+    timebox_minutes: 45
+    ideas: [scanner in deep sleep, router reboot mid-scan, Tailscale or a VPN on, two network scanners]
+  - id: PS-CH-06
+    title: Calling it from a real program
+    mission: Drive pagescan from a small script in Python, PowerShell or Node (README examples) as an app would, to find protocol gaps a client author would hit.
+    areas: [cli, progress, cancel]
+    needs: ""
+    risk: normal
+    timebox_minutes: 60
+    ideas: [read progress while scanning, send cancel through stdin from code, parse every error, unknown fields]
+  - id: PS-CH-07
+    title: Paths, names and folders
+    mission: Explore --out and --prefix with unusual paths (OneDrive and Dropbox folders, network shares, long paths, Unicode, spaces) to find save failures and wrong paths in files.
+    areas: [files]
+    needs: ""
+    risk: normal
+    timebox_minutes: 45
+    ideas: [OneDrive Files On-Demand folder, a mapped network drive, a path over 260 characters, an emoji folder name, an external drive removed mid-save]
+  - id: PS-CH-08
+    title: Windows driver zoo
+    mission: Explore Windows with vendor drivers installed next to the built-in ones (HP, Canon, Epson, Brother) to find duplicates, missing devices and wrong sources.
+    areas: [duplicates, windows-wia, list]
+    needs: "windows"
+    risk: normal
+    timebox_minutes: 60
+    ideas: [install and uninstall the vendor package between runs, PAGESCAN_DEBUG=1, WIA service restart]
+  - id: PS-CH-09
+    title: Windows on Arm
+    mission: Explore the arm64 build on a Windows on Arm PC to find anything that differs from x64, including drivers that only exist for x64.
+    areas: [scan, list, windows-wia]
+    needs: "windows arm64"
+    risk: high
+    timebox_minutes: 60
+    ideas: [USB and eSCL, x64-only vendor drivers, Get-AuthenticodeSignature on arm64]
+  - id: PS-CH-10
+    title: Image quality review with a sighted partner
+    mission: Pair with a sighted reviewer to look at a set of scans for cropping, rotation, color shifts, moire and blank pages that a screen reader user cannot judge.
+    areas: [formats, dpi]
+    needs: ""
+    risk: normal
+    timebox_minutes: 45
+    ideas: [color photo, gray text, light pencil, 75 DPI, 1200 DPI, JPEG artifacts, PDF page size]
+  - id: PS-CH-11
+    title: First-time user from the release page
+    mission: Download, verify and run pagescan as a new user following only the README, to find anything unclear or missing in the docs, the signatures or the checksums.
+    areas: [release, signing, checksums]
+    needs: ""
+    risk: normal
+    timebox_minutes: 45
+    ideas: [follow README only, check SHA256SUMS, read the troubleshooting section aloud]
+  - id: PS-CH-12
+    title: Sleep, wake and long sessions
+    mission: Explore what happens around sleep, lid close, fast user switching and long uptime to find stale device lists and stuck drivers.
+    areas: [list, hung-driver, soak]
+    needs: ""
+    risk: low
+    timebox_minutes: 45
+    ideas: [sleep mid-scan, wake and scan immediately, switch user, run for a day with periodic list]
