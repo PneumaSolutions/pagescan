@@ -12,6 +12,7 @@ use crate::{
     common::{
         delivery::{OnPage, Pages},
         listing,
+        worker::{Action, Link, Watchdog},
     },
     decode, output, resolution,
 };
@@ -472,6 +473,39 @@ pub(crate) struct CaptureState {
     pub(crate) deadline: Instant,
     pub(crate) color: ColorMode,
     pub(crate) progress: mpsc::Sender<Progress>,
+    /// Pages go to a streaming caller, so the driver waits while more than
+    /// [`MAXIMUM_WAITING_PAGES`] are still to be handed over.
+    pub(crate) streaming: bool,
+}
+
+/// Decoded pages a streaming scan holds before the driver is made to wait
+/// for the caller: a feeder faster than the caller then fills no more than
+/// this, instead of growing toward the memory cap.
+pub(crate) const MAXIMUM_WAITING_PAGES: usize = 2;
+
+/// Back-pressure for a streaming scan: wait (without holding the lock) until
+/// the caller has taken pages, or the scan is stopping. Called by the driver
+/// callback (WIA 2.0) or the transfer loop (WIA 1.0) after adding a page.
+pub(crate) fn wait_for_room(state: &Mutex<CaptureState>) {
+    loop {
+        {
+            let state = state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.streaming
+                || state.pages.len() < MAXIMUM_WAITING_PAGES
+                || stopped(&state).is_some()
+            {
+                return;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// A panic must not cross back into the driver through COM, which would
+/// abort the process: it becomes an error result instead.
+fn guarded<T>(body: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(body))
+        .unwrap_or_else(|_| Err(error("The scanned page could not be read.")))
 }
 
 impl CaptureState {
@@ -530,6 +564,20 @@ fn remember(state: &mut CaptureState, e: Error) -> Error {
 
 impl IWiaTransferCallback_Impl for Callback_Impl {
     fn TransferCallback(&self, _: i32, parameters: *const WiaTransferParams) -> Result<()> {
+        let page_done = guarded(|| self.transfer_callback(parameters))?;
+        if page_done {
+            wait_for_room(&self.state);
+        }
+        Ok(())
+    }
+    fn GetNextStream(&self, _: i32, _: &BSTR, _: &BSTR) -> Result<IStream> {
+        guarded(|| self.next_stream())
+    }
+}
+
+impl Callback_Impl {
+    /// True when a page was completed.
+    fn transfer_callback(&self, parameters: *const WiaTransferParams) -> Result<bool> {
         if parameters.is_null() {
             return Err(error("Missing scanner progress."));
         }
@@ -549,6 +597,7 @@ impl IWiaTransferCallback_Impl for Callback_Impl {
                 if let Err(e) = finish_page(&mut state) {
                     return Err(remember(&mut state, e));
                 }
+                return Ok(true);
             }
             WIA_TRANSFER_MSG_STATUS => {
                 let _ = state
@@ -557,9 +606,10 @@ impl IWiaTransferCallback_Impl for Callback_Impl {
             }
             _ => (),
         }
-        Ok(())
+        Ok(false)
     }
-    fn GetNextStream(&self, _: i32, _: &BSTR, _: &BSTR) -> Result<IStream> {
+
+    fn next_stream(&self) -> Result<IStream> {
         let mut state = self.state.lock().map_err(io_error)?;
         let refusal = if let Some(e) = stopped(&state) {
             Some(e)
@@ -667,75 +717,76 @@ pub fn scan(
     let mut delivery = Pages::new(on_page);
     CANCELLED.store(false, Ordering::Release);
     let (sender, receiver) = mpsc::channel();
+    let deadline = crate::deadline(options.timeout);
     let state = Arc::new(Mutex::new(CaptureState {
         pages: vec![],
         taken: 0,
         stream: None,
         failure: None,
-        deadline: crate::deadline(options.timeout),
+        deadline,
         color: options.color,
         progress: sender,
+        streaming: delivery.is_streaming(),
     }));
-    let result = std::thread::scope(|scope| {
-        let worker = scope.spawn(|| -> Result<()> {
-            let _apartment = Apartment::enter()?;
-            let device = BSTR::from(options.device.as_str());
-            // Use WIA 2.0 when it can open the device and finds a source;
-            // otherwise fall back to WIA 1.0 (for example, eSCL network scanners).
-            let wia2 = unsafe { manager()?.CreateDevice(0, &device) }
-                .and_then(|root| Ok((source_items(&root)?, root)));
-            let wia2 = match wia2 {
-                Ok((sources, root)) if !sources.is_empty() => Some((sources, root)),
-                Ok(_) => {
-                    debug("WIA 2.0 found no sources; using WIA 1.0");
-                    None
-                }
-                Err(e) => {
-                    debug(&format!("WIA 2.0 open failed ({e}); using WIA 1.0"));
-                    None
-                }
-            };
-            let Some((sources, _root)) = wia2 else {
-                return wia1::scan(options, &state);
-            };
-            debug("scanning through WIA 2.0");
-            let (source, item) = pick(&sources, &options.source)?;
-            configure(options, source, item)?;
-            let callback: IWiaTransferCallback = Callback {
-                state: state.clone(),
-            }
-            .into();
-            let transfer: IWiaTransfer = item.cast()?;
-            unsafe { transfer.Download(0, &callback) }
+    // The driver runs on a thread of its own, which the caller can give up
+    // on if the driver stops responding (it may block inside `Download` or
+    // `idtGetData` without ever calling back).
+    let link = Link::default();
+    let guard = link.worker_guard();
+    let thread_state = state.clone();
+    let thread_options = options.clone();
+    let worker = std::thread::Builder::new()
+        .name("pagescan-wia".into())
+        .spawn(move || {
+            let _guard = guard;
+            run(&thread_options, &thread_state)
         });
-        // When streaming, pages are moved out under the lock and handed over
-        // after it is released, so a slow `on_page` never blocks the driver's
-        // callback and the state holds only pages not yet handed over.
-        let mut handle = |event: Progress| {
-            progress(event);
-            if matches!(event, Progress::PageDone(_)) && delivery.is_streaming() {
-                let (first, fresh) = {
-                    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-                    let first = state.taken + 1;
-                    let fresh = std::mem::take(&mut state.pages);
-                    state.taken += fresh.len();
-                    (first, fresh)
-                };
-                delivery.hand_over(first, fresh);
+    // When streaming, pages are moved out under the lock and handed over
+    // after it is released, so a slow `on_page` never blocks the driver's
+    // callback and the state holds only pages not yet handed over (the
+    // driver waits once `MAXIMUM_WAITING_PAGES` are waiting).
+    let mut handle = |event: Progress| {
+        progress(event);
+        if matches!(event, Progress::PageDone(_)) && delivery.is_streaming() {
+            let (first, fresh) = {
+                let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+                let first = state.taken + 1;
+                let fresh = std::mem::take(&mut state.pages);
+                state.taken += fresh.len();
+                (first, fresh)
+            };
+            delivery.hand_over(first, fresh);
+        }
+    };
+    let mut abandoned = None;
+    let result = match worker {
+        Err(e) => Err(error(format!("Could not start the scan thread: {e}"))),
+        Ok(worker) => {
+            let mut watchdog = Watchdog::new(deadline);
+            while !worker.is_finished() {
+                if let Ok(event) = receiver.recv_timeout(std::time::Duration::from_millis(100)) {
+                    handle(event);
+                }
+                let cancelled = CANCELLED.load(Ordering::Acquire);
+                if watchdog.check(Instant::now(), cancelled) == Action::Abandon {
+                    debug("the scanner driver did not stop; leaving its thread");
+                    link.abandon();
+                    abandoned = Some(watchdog.reason(cancelled));
+                    break;
+                }
             }
-        };
-        while !worker.is_finished() {
-            if let Ok(event) = receiver.recv_timeout(std::time::Duration::from_millis(100)) {
+            for event in receiver.try_iter() {
                 handle(event);
             }
+            if abandoned.is_some() {
+                Ok(())
+            } else {
+                worker
+                    .join()
+                    .unwrap_or_else(|_| Err(error("The scanner thread stopped unexpectedly.")))
+            }
         }
-        for event in receiver.try_iter() {
-            handle(event);
-        }
-        worker
-            .join()
-            .unwrap_or_else(|_| Err(error("The scanner thread stopped unexpectedly.")))
-    });
+    };
     // The driver may still hold the callback, so take the pages out of the
     // shared state instead of unwrapping it.
     let (remaining, first, incomplete, failure) = {
@@ -751,6 +802,7 @@ pub fn scan(
     delivery.hand_over(first, remaining);
     let captured = delivery.count() > 0;
     let error = match result {
+        _ if abandoned.is_some() => Some(ScanError::new(abandoned.unwrap_or_default())),
         // Our own reason for stopping (cancel, timeout, limits, bad page).
         Ok(()) | Err(_) if failure.is_some() => Some(ScanError {
             message: failure.unwrap_or_default(),
@@ -772,6 +824,39 @@ pub fn scan(
         delivered,
         error,
     }
+}
+
+/// On the scan thread, in its own COM apartment: the whole transfer.
+fn run(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> Result<()> {
+    let _apartment = Apartment::enter()?;
+    let device = BSTR::from(options.device.as_str());
+    // Use WIA 2.0 when it can open the device and finds a source;
+    // otherwise fall back to WIA 1.0 (for example, eSCL network scanners).
+    let wia2 = unsafe { manager()?.CreateDevice(0, &device) }
+        .and_then(|root| Ok((source_items(&root)?, root)));
+    let wia2 = match wia2 {
+        Ok((sources, root)) if !sources.is_empty() => Some((sources, root)),
+        Ok(_) => {
+            debug("WIA 2.0 found no sources; using WIA 1.0");
+            None
+        }
+        Err(e) => {
+            debug(&format!("WIA 2.0 open failed ({e}); using WIA 1.0"));
+            None
+        }
+    };
+    let Some((sources, _root)) = wia2 else {
+        return wia1::scan(options, state);
+    };
+    debug("scanning through WIA 2.0");
+    let (source, item) = pick(&sources, &options.source)?;
+    configure(options, source, item)?;
+    let callback: IWiaTransferCallback = Callback {
+        state: state.clone(),
+    }
+    .into();
+    let transfer: IWiaTransfer = item.cast()?;
+    unsafe { transfer.Download(0, &callback) }
 }
 
 fn scan_error(e: Error) -> ScanError {
@@ -819,6 +904,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(5),
             color: ColorMode::Gray,
             progress: sender,
+            streaming: false,
         };
         add_page(&mut state, DynamicImage::new_luma8(2, 2)).unwrap();
         assert_eq!(state.total(), 4);
@@ -837,6 +923,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(5),
             color: ColorMode::Gray,
             progress: sender,
+            streaming: false,
         }));
         let callback: IWiaTransferCallback = Callback {
             state: state.clone(),
@@ -894,5 +981,50 @@ mod tests {
             })
             .collect();
         assert_eq!(done, vec![1, 2]);
+    }
+
+    fn waiting_state(pages: usize, streaming: bool, deadline: Instant) -> Arc<Mutex<CaptureState>> {
+        let (sender, _) = mpsc::channel();
+        Arc::new(Mutex::new(CaptureState {
+            pages: (0..pages).map(|_| DynamicImage::new_luma8(1, 1)).collect(),
+            taken: 0,
+            stream: None,
+            failure: None,
+            deadline,
+            color: ColorMode::Gray,
+            progress: sender,
+            streaming,
+        }))
+    }
+
+    #[test]
+    fn a_streaming_driver_waits_while_pages_pile_up_until_the_caller_takes_them() {
+        let later = Instant::now() + Duration::from_secs(30);
+        let state = waiting_state(MAXIMUM_WAITING_PAGES, true, later);
+        let taker = {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                state.lock().unwrap().pages.clear();
+            })
+        };
+        let started = Instant::now();
+        wait_for_room(&state);
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        taker.join().unwrap();
+        // Room already, a plain scan that keeps every page, or a scan that is
+        // stopping: no wait.
+        let started = Instant::now();
+        wait_for_room(&waiting_state(MAXIMUM_WAITING_PAGES - 1, true, later));
+        wait_for_room(&waiting_state(10, false, later));
+        wait_for_room(&waiting_state(10, true, Instant::now()));
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn a_panic_in_a_driver_callback_becomes_an_error() {
+        let result: Result<()> = guarded(|| panic!("decoder bug"));
+        assert!(result.is_err());
+        assert_eq!(guarded(|| Ok(3)).unwrap(), 3);
     }
 }

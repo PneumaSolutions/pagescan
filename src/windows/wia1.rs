@@ -8,7 +8,7 @@ use crate::{
     Progress, ScanOptions, Source, SourceChoice, SourceKind,
     wia::{
         CaptureState, add_page, configure_image, decode_bmp, error, guid, number, set_number,
-        stopped, text, write_number,
+        stopped, text, wait_for_room, write_number,
     },
 };
 use std::sync::{Arc, Mutex};
@@ -330,10 +330,10 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
         };
         let page = decode_bmp(&bytes)?;
         drop(bytes);
-        let mut state = state.lock().map_err(|e| error(e.to_string()))?;
-        add_page(&mut state, page)?;
+        add_page(&mut *state.lock().map_err(|e| error(e.to_string()))?, page)?;
         if !feeder {
             return Ok(());
         }
+        wait_for_room(state);
     }
 }
