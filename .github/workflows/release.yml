@@ -1,0 +1,95 @@
+name: Release
+
+# Push a tag like v0.1.0 to build binaries and create a draft GitHub release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows ${{ matrix.arch }}
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+      - name: Build
+        run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Package
+        shell: pwsh
+        run: |
+          $name = "pagescan-${{ github.ref_name }}-windows-${{ matrix.arch }}"
+          New-Item -ItemType Directory $name | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/pagescan.exe, README.md, LICENSE, CHANGELOG.md, THIRD-PARTY-LICENSES.html $name
+          Compress-Archive -Path $name -DestinationPath "$name.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.arch }}
+          path: pagescan-*.zip
+
+  macos:
+    name: macOS universal
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build
+        run: |
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin
+      - name: Package
+        run: |
+          name="pagescan-${GITHUB_REF_NAME}-macos-universal"
+          mkdir "$name"
+          lipo -create -output "$name/pagescan" \
+            target/aarch64-apple-darwin/release/pagescan \
+            target/x86_64-apple-darwin/release/pagescan
+          lipo -info "$name/pagescan"
+          # Ad-hoc signature only. Pneuma signs and notarizes official builds.
+          codesign --force --sign - "$name/pagescan"
+          cp README.md LICENSE CHANGELOG.md THIRD-PARTY-LICENSES.html "$name/"
+          zip -r "$name.zip" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: pagescan-*.zip
+
+  release:
+    name: Draft release
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum *.zip > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" --draft --title "pagescan $GITHUB_REF_NAME" \
+            --notes "See CHANGELOG.md. The macOS build has not yet been tested on scanner hardware."

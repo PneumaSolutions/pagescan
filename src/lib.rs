@@ -1,25 +1,29 @@
-//! Scan pages from Windows scanners through WIA 2.0.
+//! Scan pages from flatbed and document-feeder scanners on Windows and macOS.
 //!
 //! The library has three parts:
 //!
-//! * [`list_scanners`] finds local WIA scanners and their sources (flatbed, feeder).
+//! * [`list_scanners`] finds scanners and their sources (flatbed, feeder).
 //! * [`scan`] captures one or more pages and returns them as decoded images.
 //! * [`output::save`] writes pages to a folder as PNG, JPEG or a single PDF.
 //!
-//! Scanning only works on Windows. On other platforms the functions return an
-//! error, but the image, PDF and output helpers work everywhere.
+//! Backends: Windows uses WIA 2.0 with a WIA 1.0 fallback (`src/windows`).
+//! macOS uses ImageCaptureCore (`src/macos`); it is not yet tested on scanner
+//! hardware. On macOS, call [`list_scanners`] and [`scan`] from the main
+//! thread: they pump the main run loop while waiting for the scanner.
+//! On other platforms they return an error, but the image, PDF and output
+//! helpers (`src/common`) work everywhere.
 use serde::{Deserialize, Serialize};
 use std::{fmt, time::Duration};
 
-pub mod output;
-pub mod pdf;
-pub mod resolution;
+mod common;
+#[cfg(target_os = "macos")]
+#[path = "macos/mod.rs"]
+mod ica;
 #[cfg(windows)]
-pub mod wia;
-#[cfg(windows)]
-mod wia1;
-#[cfg(windows)]
-mod wia_stream;
+#[path = "windows/mod.rs"]
+mod wia;
+
+pub use common::{output, pdf, resolution};
 
 pub use image::DynamicImage;
 
@@ -30,7 +34,7 @@ pub const MAXIMUM_PAGE_PIXELS: u64 = 250_000_000;
 /// Largest number of pages accepted in one scan.
 pub const MAXIMUM_PAGES: usize = 500;
 
-/// A local WIA scanner.
+/// A scanner.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Device {
     pub id: String,
@@ -45,7 +49,9 @@ pub struct Device {
 /// A paper source on a scanner.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Source {
-    /// WIA full item name; pass to [`ScanOptions::source`] to pick this source.
+    /// Source ID; pass to [`ScanOptions::source`] as [`SourceChoice::Id`].
+    /// On Windows (WIA 2.0) this is the driver's item name; for WIA 1.0
+    /// devices and on macOS it is `flatbed` or `feeder`.
     pub id: String,
     pub kind: SourceKind,
     pub duplex: bool,
@@ -74,13 +80,13 @@ pub enum SourceChoice {
     Auto,
     Flatbed,
     Feeder,
-    /// A WIA full item name, as listed in [`Source::id`].
+    /// A source ID, as listed in [`Source::id`].
     Id(String),
 }
 
 #[derive(Clone, Debug)]
 pub struct ScanOptions {
-    /// WIA device ID, as listed in [`Device::id`].
+    /// Device ID, as listed in [`Device::id`].
     pub device: String,
     pub source: SourceChoice,
     pub dpi: u32,
@@ -116,6 +122,7 @@ pub struct ScanOutcome {
 pub struct ScanError {
     pub message: String,
     /// The Windows HRESULT, when the error came from Windows or the driver.
+    /// Always `None` on macOS.
     pub hresult: Option<u32>,
 }
 
@@ -148,13 +155,17 @@ pub enum Progress {
     PageDone(usize),
 }
 
-/// List local WIA scanners and their sources.
+/// List scanners and their sources.
 pub fn list_scanners() -> Result<Vec<Device>, ScanError> {
     #[cfg(windows)]
     {
         wia::devices()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        ica::devices()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Err(unsupported())
     }
@@ -162,13 +173,27 @@ pub fn list_scanners() -> Result<Vec<Device>, ScanError> {
 
 /// Scan pages. `progress` is called on the calling thread while the scan runs.
 pub fn scan(options: &ScanOptions, progress: impl FnMut(Progress)) -> ScanOutcome {
+    if !(resolution::MINIMUM_DPI..=resolution::MAXIMUM_DPI).contains(&options.dpi) {
+        return ScanOutcome {
+            pages: vec![],
+            error: Some(ScanError::new(format!(
+                "DPI must be between {} and {}.",
+                resolution::MINIMUM_DPI,
+                resolution::MAXIMUM_DPI
+            ))),
+        };
+    }
     #[cfg(windows)]
     {
         wia::scan(options, progress)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = (options, progress);
+        ica::scan(options, progress)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = progress;
         ScanOutcome {
             pages: vec![],
             error: Some(unsupported()),
@@ -177,12 +202,46 @@ pub fn scan(options: &ScanOptions, progress: impl FnMut(Progress)) -> ScanOutcom
 }
 
 /// Ask a running [`scan`] to stop. Pages finished so far are kept.
+/// Safe to call from any thread.
 pub fn cancel() {
     #[cfg(windows)]
     wia::cancel();
+    #[cfg(target_os = "macos")]
+    ica::cancel();
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn unsupported() -> ScanError {
-    ScanError::new("Scanning requires Windows (WIA 2.0).")
+    ScanError::new("Scanning requires Windows or macOS.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn out_of_range_dpi_is_rejected_before_any_device_work() {
+        let mut options = ScanOptions::new("x");
+        options.dpi = 10;
+        let outcome = scan(&options, |_| {});
+        assert!(outcome.error.unwrap().message.contains("between"));
+    }
+
+    #[test]
+    fn json_field_names_are_stable() {
+        let device = Device {
+            id: "d".into(),
+            name: "n".into(),
+            sources: vec![Source {
+                id: "flatbed".into(),
+                kind: SourceKind::Flatbed,
+                duplex: false,
+            }],
+            error: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&device).unwrap(),
+            r#"{"id":"d","name":"n","sources":[{"id":"flatbed","kind":"flatbed","duplex":false}]}"#
+        );
+    }
 }

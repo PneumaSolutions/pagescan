@@ -1,20 +1,26 @@
 [package]
-name = "wia-scan"
+name = "pagescan"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "Scan pages from Windows flatbed and feeder scanners (WIA 2.0) from the command line or as a Rust library."
+authors = ["Pneuma Solutions"]
+description = "Scan pages from flatbed and feeder scanners on Windows (WIA) and macOS (ImageCaptureCore), from a JSON-speaking CLI or a Rust library."
+repository = "https://github.com/PneumaSolutions/pagescan"
+homepage = "https://github.com/PneumaSolutions/pagescan"
 readme = "README.md"
-keywords = ["scanner", "wia", "windows", "accessibility"]
-categories = ["command-line-utilities", "multimedia::images", "os::windows-apis"]
+keywords = ["scanner", "wia", "imagecapture", "accessibility", "scanning"]
+categories = ["command-line-utilities", "multimedia::images", "os::windows-apis", "os::macos-apis"]
+exclude = [".github/", "about.hbs", "about.toml"]
+# Not published to crates.io yet; remove this line to allow `cargo publish`.
+publish = false
 
 [lib]
-name = "wia_scan"
+name = "pagescan"
 path = "src/lib.rs"
 
 [[bin]]
-name = "wia-scan"
+name = "pagescan"
 path = "src/main.rs"
 
 [dependencies]
@@ -32,6 +38,32 @@ windows = { version = "0.62", features = [
     "Win32_System_Variant",
     "Win32_System_Ole",
     "Win32_Graphics_Gdi",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSDate",
+    "NSError",
+    "NSGeometry",
+    "NSIndexSet",
+    "NSObjCRuntime",
+    "NSObject",
+    "NSRunLoop",
+    "NSString",
+    "NSURL",
+    "NSValue",
+    "objc2-core-foundation",
+] }
+objc2-image-capture-core = { version = "0.3", default-features = false, features = [
+    "std",
+    "ICDevice",
+    "ICDeviceBrowser",
+    "ICScannerDevice",
+    "ICScannerFunctionalUnits",
+    "objc2-core-foundation",
 ] }
 
 [dev-dependencies]

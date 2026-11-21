@@ -1,0 +1,715 @@
+//! macOS backend: ImageCaptureCore (`ICDeviceBrowser` + `ICScannerDevice`).
+//!
+//! NOT YET TESTED ON SCANNER HARDWARE. It type-checks for both Apple targets,
+//! but nobody has run it against a real scanner.
+//!
+//! ImageCaptureCore is asynchronous and delivers delegate callbacks on the
+//! main thread, so every public function here must run on the main thread.
+//! It pumps the main run loop until the callback it is waiting for arrives,
+//! or until a timeout.
+//!
+//! Flow: browse for scanners (USB, shared, Bonjour/eSCL network), open a
+//! session, select the functional unit (flatbed or feeder), configure it,
+//! scan to PNG files in a private temp folder, decode them, then close the
+//! session and delete the folder.
+use crate::{
+    ColorMode, Device, MAXIMUM_PAGE_PIXELS, MAXIMUM_PAGES, Progress, ScanError, ScanOptions,
+    ScanOutcome, Source, SourceChoice, SourceKind, output,
+};
+use image::DynamicImage;
+use objc2::{
+    DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, rc::Retained,
+    runtime::ProtocolObject,
+};
+use objc2_foundation::{
+    NSDate, NSDefaultRunLoopMode, NSError, NSIndexSet, NSNotFound, NSObject, NSObjectProtocol,
+    NSPoint, NSRect, NSRunLoop, NSString, NSURL,
+};
+use objc2_image_capture_core::{
+    ICDevice, ICDeviceBrowser, ICDeviceBrowserDelegate, ICDeviceDelegate, ICDeviceLocationTypeMask,
+    ICDeviceTypeMask, ICScannerBitDepth, ICScannerDevice, ICScannerDeviceDelegate,
+    ICScannerFunctionalUnit, ICScannerFunctionalUnitDocumentFeeder, ICScannerFunctionalUnitFlatbed,
+    ICScannerFunctionalUnitType, ICScannerMeasurementUnit, ICScannerPixelDataType,
+    ICScannerTransferMode,
+};
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+
+pub fn cancel() {
+    CANCELLED.store(true, Ordering::Release);
+}
+
+/// How long to keep browsing after local devices are listed, so Bonjour
+/// (network) scanners have time to appear.
+const NETWORK_GRACE: Duration = Duration::from_secs(3);
+/// Longest time to browse for devices.
+const BROWSE_LIMIT: Duration = Duration::from_secs(10);
+const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
+const SELECT_TIMEOUT: Duration = Duration::from_secs(20);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Time allowed for the scanner to stop after a cancel request.
+const CANCEL_GRACE: Duration = Duration::from_secs(15);
+
+/// Everything the delegate has heard. Only touched on the main thread.
+#[derive(Default)]
+struct Events {
+    devices: Vec<Retained<ICScannerDevice>>,
+    enumerated_local: bool,
+    session_opened: Option<Result<(), String>>,
+    session_closed: bool,
+    ready: bool,
+    selected: Vec<(ICScannerFunctionalUnitType, Option<String>)>,
+    pages: Vec<PathBuf>,
+    completed: Option<Option<String>>,
+    device_error: Option<String>,
+}
+
+fn describe(error: &NSError) -> String {
+    let text = error.localizedDescription().to_string();
+    if text.is_empty() {
+        format!("Scanner error {} ({}).", error.code(), error.domain())
+    } else {
+        text
+    }
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements and Delegate has no Drop.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PagescanScannerDelegate"]
+    #[ivars = RefCell<Events>]
+    struct Delegate;
+
+    unsafe impl NSObjectProtocol for Delegate {}
+
+    unsafe impl ICDeviceBrowserDelegate for Delegate {
+        #[unsafe(method(deviceBrowser:didAddDevice:moreComing:))]
+        fn did_add_device(&self, _browser: &ICDeviceBrowser, device: &ICDevice, _more: bool) {
+            if let Some(scanner) = device.downcast_ref::<ICScannerDevice>() {
+                self.ivars().borrow_mut().devices.push(scanner.retain());
+            }
+        }
+
+        #[unsafe(method(deviceBrowser:didRemoveDevice:moreGoing:))]
+        fn did_remove_device(&self, _browser: &ICDeviceBrowser, device: &ICDevice, _more: bool) {
+            self.ivars().borrow_mut().devices.retain(|known| {
+                let known: &ICDevice = known;
+                !std::ptr::eq(known, device)
+            });
+        }
+
+        #[unsafe(method(deviceBrowserDidEnumerateLocalDevices:))]
+        fn did_enumerate_local(&self, _browser: &ICDeviceBrowser) {
+            self.ivars().borrow_mut().enumerated_local = true;
+        }
+    }
+
+    unsafe impl ICDeviceDelegate for Delegate {
+        #[unsafe(method(device:didCloseSessionWithError:))]
+        fn did_close_session(&self, _device: &ICDevice, _error: Option<&NSError>) {
+            self.ivars().borrow_mut().session_closed = true;
+        }
+
+        #[unsafe(method(didRemoveDevice:))]
+        fn device_removed(&self, _device: &ICDevice) {
+            self.ivars().borrow_mut().device_error = Some("The scanner was disconnected.".into());
+        }
+
+        #[unsafe(method(device:didOpenSessionWithError:))]
+        fn did_open_session(&self, _device: &ICDevice, error: Option<&NSError>) {
+            self.ivars().borrow_mut().session_opened = Some(match error {
+                None => Ok(()),
+                Some(e) => Err(describe(e)),
+            });
+        }
+
+        #[unsafe(method(deviceDidBecomeReady:))]
+        fn did_become_ready(&self, _device: &ICDevice) {
+            self.ivars().borrow_mut().ready = true;
+        }
+
+        #[unsafe(method(device:didEncounterError:))]
+        fn did_encounter_error(&self, _device: &ICDevice, error: Option<&NSError>) {
+            if let Some(e) = error {
+                self.ivars().borrow_mut().device_error = Some(describe(e));
+            }
+        }
+    }
+
+    unsafe impl ICScannerDeviceDelegate for Delegate {
+        #[unsafe(method(scannerDevice:didSelectFunctionalUnit:error:))]
+        fn did_select_unit(
+            &self,
+            _scanner: &ICScannerDevice,
+            unit: &ICScannerFunctionalUnit,
+            error: Option<&NSError>,
+        ) {
+            let kind = unsafe { unit.r#type() };
+            self.ivars().borrow_mut().selected.push((kind, error.map(describe)));
+        }
+
+        #[unsafe(method(scannerDevice:didScanToURL:))]
+        fn did_scan_to_url(&self, _scanner: &ICScannerDevice, url: &NSURL) {
+            if let Some(path) = url.path() {
+                self.ivars().borrow_mut().pages.push(PathBuf::from(path.to_string()));
+            }
+        }
+
+        #[unsafe(method(scannerDevice:didCompleteScanWithError:))]
+        fn did_complete_scan(&self, _scanner: &ICScannerDevice, error: Option<&NSError>) {
+            self.ivars().borrow_mut().completed = Some(error.map(describe));
+        }
+    }
+);
+
+impl Delegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(RefCell::new(Events::default()));
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn events(&self) -> std::cell::RefMut<'_, Events> {
+        self.ivars().borrow_mut()
+    }
+
+    /// Run the main run loop until `done` is true or `timeout` passes.
+    fn pump(&self, timeout: Duration, mut done: impl FnMut(&Events) -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if done(&self.ivars().borrow()) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            run_briefly();
+        }
+    }
+}
+
+/// Run the current (main) run loop for up to 50 ms.
+fn run_briefly() {
+    let limit = NSDate::dateWithTimeIntervalSinceNow(0.05);
+    let ran =
+        NSRunLoop::currentRunLoop().runMode_beforeDate(unsafe { NSDefaultRunLoopMode }, &limit);
+    if !ran {
+        // No input sources yet; avoid spinning.
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn main_thread() -> Result<MainThreadMarker, ScanError> {
+    MainThreadMarker::new()
+        .ok_or_else(|| ScanError::new("On macOS, scanning must be started from the main thread."))
+}
+
+/// A stable ID for a device: persistent ID, else UUID, else name.
+fn device_id(device: &ICScannerDevice) -> String {
+    unsafe {
+        device
+            .persistentIDString()
+            .or_else(|| device.UUIDString())
+            .or_else(|| device.name())
+    }
+    .map(|s| s.to_string())
+    .unwrap_or_default()
+}
+
+fn device_name(device: &ICScannerDevice) -> String {
+    unsafe { device.name() }
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "Scanner".into())
+}
+
+/// Start browsing for scanners and wait for local devices plus a grace
+/// period for network devices. Stop early once `want` is found.
+fn browse(delegate: &Delegate, want: Option<&str>) -> Retained<ICDeviceBrowser> {
+    let browser = unsafe { ICDeviceBrowser::new() };
+    let mask = ICDeviceTypeMask::Scanner.0
+        | ICDeviceLocationTypeMask::Local.0
+        | ICDeviceLocationTypeMask::Shared.0
+        | ICDeviceLocationTypeMask::Bonjour.0
+        | ICDeviceLocationTypeMask::Bluetooth.0
+        | ICDeviceLocationTypeMask::Remote.0;
+    unsafe {
+        browser.setDelegate(Some(ProtocolObject::from_ref(delegate)));
+        browser.setBrowsedDeviceTypeMask(ICDeviceTypeMask(mask));
+        browser.start();
+    }
+    let started = Instant::now();
+    let mut local_done_at: Option<Instant> = None;
+    delegate.pump(BROWSE_LIMIT, |events| {
+        if let Some(id) = want
+            && events.devices.iter().any(|d| device_id(d) == id)
+        {
+            return true;
+        }
+        if events.enumerated_local && local_done_at.is_none() {
+            local_done_at = Some(Instant::now());
+        }
+        // Some systems never send the "local devices enumerated" callback.
+        let since = local_done_at.unwrap_or(started + NETWORK_GRACE);
+        Instant::now() >= since + NETWORK_GRACE
+    });
+    browser
+}
+
+fn open_session(delegate: &Delegate, scanner: &ICScannerDevice) -> Result<(), String> {
+    {
+        let mut events = delegate.events();
+        events.session_opened = None;
+        events.session_closed = false;
+        events.ready = false;
+        events.selected.clear();
+        events.device_error = None;
+    }
+    unsafe {
+        scanner.setDelegate(Some(ProtocolObject::from_ref(delegate)));
+        scanner.requestOpenSession();
+    }
+    if !delegate.pump(SESSION_TIMEOUT, |e| e.session_opened.is_some()) {
+        return Err("The scanner did not respond. Check that it is on and connected.".into());
+    }
+    delegate.events().session_opened.take().unwrap_or(Ok(()))?;
+    // The scanner reports ready and selects its default unit shortly after.
+    delegate.pump(SELECT_TIMEOUT, |e| e.ready || !e.selected.is_empty());
+    Ok(())
+}
+
+fn close_session(delegate: &Delegate, scanner: &ICScannerDevice) {
+    if unsafe { scanner.hasOpenSession() } {
+        delegate.events().session_closed = false;
+        unsafe { scanner.requestCloseSession() };
+        delegate.pump(CLOSE_TIMEOUT, |e| e.session_closed);
+    }
+    unsafe { scanner.setDelegate(None) };
+}
+
+fn selected_unit(scanner: &ICScannerDevice) -> Option<Retained<ICScannerFunctionalUnit>> {
+    // Declared non-null in the headers, but can be nil before the scanner is
+    // ready; read it as optional.
+    unsafe { msg_send![scanner, selectedFunctionalUnit] }
+}
+
+fn select_unit(
+    delegate: &Delegate,
+    scanner: &ICScannerDevice,
+    kind: ICScannerFunctionalUnitType,
+) -> Result<Retained<ICScannerFunctionalUnit>, String> {
+    if let Some(unit) = selected_unit(scanner)
+        && unsafe { unit.r#type() } == kind
+    {
+        return Ok(unit);
+    }
+    delegate.events().selected.clear();
+    unsafe { scanner.requestSelectFunctionalUnit(kind) };
+    let found = delegate.pump(SELECT_TIMEOUT, |e| {
+        e.selected
+            .iter()
+            .any(|(k, err)| *k == kind || err.is_some())
+    });
+    if let Some((_, Some(err))) = delegate.events().selected.iter().find(|(_, e)| e.is_some()) {
+        return Err(err.clone());
+    }
+    match selected_unit(scanner) {
+        Some(unit) if found && unsafe { unit.r#type() } == kind => Ok(unit),
+        _ => Err("The scanner did not switch to the requested source.".into()),
+    }
+}
+
+fn available_units(scanner: &ICScannerDevice) -> Vec<ICScannerFunctionalUnitType> {
+    let mut kinds: Vec<_> = unsafe { scanner.availableFunctionalUnitTypes() }
+        .to_vec()
+        .iter()
+        .map(|n| ICScannerFunctionalUnitType(n.unsignedIntegerValue()))
+        .filter(|k| {
+            *k == ICScannerFunctionalUnitType::Flatbed
+                || *k == ICScannerFunctionalUnitType::DocumentFeeder
+        })
+        .collect();
+    if kinds.is_empty()
+        && let Some(unit) = selected_unit(scanner)
+    {
+        kinds.push(unsafe { unit.r#type() });
+    }
+    kinds
+}
+
+fn sources_of(delegate: &Delegate, scanner: &ICScannerDevice) -> Result<Vec<Source>, String> {
+    let mut sources = vec![];
+    for kind in available_units(scanner) {
+        if kind == ICScannerFunctionalUnitType::Flatbed {
+            sources.push(Source {
+                id: "flatbed".into(),
+                kind: SourceKind::Flatbed,
+                duplex: false,
+            });
+        } else if kind == ICScannerFunctionalUnitType::DocumentFeeder {
+            // Duplex support is only visible once the feeder is selected.
+            let duplex = select_unit(delegate, scanner, kind)
+                .ok()
+                .and_then(|unit| {
+                    unit.downcast::<ICScannerFunctionalUnitDocumentFeeder>()
+                        .ok()
+                })
+                .is_some_and(|feeder| unsafe { feeder.supportsDuplexScanning() });
+            sources.push(Source {
+                id: "feeder".into(),
+                kind: SourceKind::Feeder,
+                duplex,
+            });
+        }
+    }
+    Ok(sources)
+}
+
+pub fn devices() -> Result<Vec<Device>, ScanError> {
+    let mtm = main_thread()?;
+    let delegate = Delegate::new(mtm);
+    let browser = browse(&delegate, None);
+    let scanners = delegate.events().devices.clone();
+    let mut result = vec![];
+    for scanner in scanners.iter().take(100) {
+        let sources =
+            open_session(&delegate, scanner).and_then(|()| sources_of(&delegate, scanner));
+        close_session(&delegate, scanner);
+        let (sources, error) = match sources {
+            Ok(sources) => (sources, None),
+            Err(e) => (vec![], Some(e)),
+        };
+        result.push(Device {
+            id: device_id(scanner),
+            name: device_name(scanner),
+            sources,
+            error,
+        });
+    }
+    unsafe {
+        browser.stop();
+        browser.setDelegate(None);
+    }
+    Ok(result)
+}
+
+/// The values in an index set, for error messages (at most 64).
+fn index_values(set: &NSIndexSet) -> Vec<usize> {
+    let mut values = vec![];
+    let mut index = set.firstIndex();
+    while index != NSNotFound as usize && values.len() < 64 {
+        values.push(index);
+        index = set.indexGreaterThanIndex(index);
+    }
+    values
+}
+
+fn configure(
+    options: &ScanOptions,
+    unit: &ICScannerFunctionalUnit,
+    feeder: bool,
+) -> Result<(), String> {
+    unsafe {
+        if unit
+            .supportedMeasurementUnits()
+            .containsIndex(ICScannerMeasurementUnit::Inches.0)
+        {
+            unit.setMeasurementUnit(ICScannerMeasurementUnit::Inches);
+        }
+        let dpi = options.dpi as usize;
+        let supported = unit.supportedResolutions();
+        if !supported.containsIndex(dpi) {
+            let list: Vec<String> = index_values(&supported)
+                .iter()
+                .map(usize::to_string)
+                .collect();
+            return Err(if list.is_empty() {
+                format!("This scanner source does not support {dpi} DPI.")
+            } else {
+                format!(
+                    "This scanner source does not support {dpi} DPI. Supported: {}.",
+                    list.join(", ")
+                )
+            });
+        }
+        unit.setResolution(dpi);
+        if unit.resolution() != dpi {
+            return Err(format!("The scanner did not accept {dpi} DPI."));
+        }
+        // Best effort: pages are converted to the requested mode afterwards.
+        unit.setPixelDataType(match options.color {
+            ColorMode::Color => ICScannerPixelDataType::RGB,
+            ColorMode::Gray => ICScannerPixelDataType::Gray,
+        });
+        if unit
+            .supportedBitDepths()
+            .containsIndex(ICScannerBitDepth::Depth8Bits.0)
+        {
+            unit.setBitDepth(ICScannerBitDepth::Depth8Bits);
+        }
+        // Scan the whole bed, or the feeder's document size.
+        let size = if feeder {
+            unit.downcast_ref::<ICScannerFunctionalUnitDocumentFeeder>()
+                .map(|f| f.documentSize())
+        } else {
+            unit.downcast_ref::<ICScannerFunctionalUnitFlatbed>()
+                .map(|_| unit.physicalSize())
+        };
+        if let Some(size) = size
+            && size.width > 0.0
+            && size.height > 0.0
+        {
+            unit.setScanArea(NSRect::new(NSPoint::new(0.0, 0.0), size));
+        }
+        if let Some(feeder_unit) = unit.downcast_ref::<ICScannerFunctionalUnitDocumentFeeder>() {
+            if options.duplex && !feeder_unit.supportsDuplexScanning() {
+                return Err("The selected source does not support two-sided scanning.".into());
+            }
+            if feeder_unit.supportsDuplexScanning() {
+                feeder_unit.setDuplexScanningEnabled(options.duplex);
+            }
+        } else if options.duplex {
+            return Err("The selected source does not support two-sided scanning.".into());
+        }
+    }
+    Ok(())
+}
+
+fn temp_folder() -> std::io::Result<PathBuf> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("pagescan-{}-{nanos}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    Ok(dir)
+}
+
+fn decode_page(path: &Path) -> Result<DynamicImage, String> {
+    let reader = image::ImageReader::open(path)
+        .and_then(|r| r.with_guessed_format())
+        .map_err(|e| e.to_string())?;
+    let (w, h) = image::ImageReader::open(path)
+        .and_then(|r| r.with_guessed_format())
+        .map_err(|e| e.to_string())?
+        .into_dimensions()
+        .map_err(|e| e.to_string())?;
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAXIMUM_PAGE_PIXELS {
+        return Err("Scanned page dimensions exceed the supported limit.".into());
+    }
+    reader
+        .decode()
+        .map_err(|e| format!("Could not read a scanned page: {e}"))
+}
+
+/// Pick the functional unit for the requested source.
+fn wanted_unit(
+    choice: &SourceChoice,
+    available: &[ICScannerFunctionalUnitType],
+) -> Result<ICScannerFunctionalUnitType, String> {
+    let flatbed = ICScannerFunctionalUnitType::Flatbed;
+    let feeder = ICScannerFunctionalUnitType::DocumentFeeder;
+    let want = match choice {
+        SourceChoice::Auto => {
+            if available.contains(&flatbed) || available.is_empty() {
+                flatbed
+            } else {
+                feeder
+            }
+        }
+        SourceChoice::Flatbed => flatbed,
+        SourceChoice::Feeder => feeder,
+        SourceChoice::Id(id) if id.eq_ignore_ascii_case("flatbed") => flatbed,
+        SourceChoice::Id(id) if id.eq_ignore_ascii_case("feeder") => feeder,
+        SourceChoice::Id(_) => {
+            return Err("Unknown source. On macOS use flatbed or feeder.".into());
+        }
+    };
+    if !available.is_empty() && !available.contains(&want) {
+        return Err("The scanner does not have the requested source.".into());
+    }
+    Ok(want)
+}
+
+/// Scan into `folder`, reporting progress. Returns once the scanner reports
+/// completion, or with an error.
+fn run_scan(
+    delegate: &Delegate,
+    scanner: &ICScannerDevice,
+    options: &ScanOptions,
+    folder: &Path,
+    deadline: Instant,
+    progress: &mut impl FnMut(Progress),
+) -> Result<(), String> {
+    let kind = wanted_unit(&options.source, &available_units(scanner))?;
+    let unit = select_unit(delegate, scanner, kind)?;
+    configure(
+        options,
+        &unit,
+        kind == ICScannerFunctionalUnitType::DocumentFeeder,
+    )?;
+    unsafe {
+        scanner.setTransferMode(ICScannerTransferMode::FileBased);
+        let path = NSString::from_str(&folder.to_string_lossy());
+        scanner.setDownloadsDirectory(&NSURL::fileURLWithPath_isDirectory(&path, true));
+        scanner.setDocumentName(&NSString::from_str("page"));
+        scanner.setDocumentUTI(&NSString::from_str("public.png"));
+    }
+    {
+        let mut events = delegate.events();
+        events.pages.clear();
+        events.completed = None;
+        events.device_error = None;
+    }
+    unsafe { scanner.requestScan() };
+    let mut last_percent = -1;
+    let mut reported_pages = 0;
+    let mut stop: Option<(String, Instant)> = None;
+    loop {
+        run_briefly();
+        let percent = unsafe { unit.scanProgressPercentDone() }.clamp(0.0, 100.0) as i32;
+        if percent != last_percent {
+            last_percent = percent;
+            progress(Progress::Percent(percent));
+        }
+        let (pages, completed, device_error) = {
+            let events = delegate.events();
+            (
+                events.pages.len(),
+                events.completed.clone(),
+                events.device_error.clone(),
+            )
+        };
+        while reported_pages < pages {
+            reported_pages += 1;
+            progress(Progress::PageDone(reported_pages));
+        }
+        if let Some(completed) = completed {
+            return match (stop, completed) {
+                (Some((reason, _)), _) => Err(reason),
+                (None, Some(error)) => Err(error),
+                (None, None) => Ok(()),
+            };
+        }
+        if let Some(error) = device_error {
+            return Err(error);
+        }
+        match &stop {
+            None => {
+                let reason = if CANCELLED.load(Ordering::Acquire) {
+                    Some("The scan was cancelled.")
+                } else if Instant::now() >= deadline {
+                    Some("The scan timed out.")
+                } else if pages >= MAXIMUM_PAGES {
+                    Some("The scan reached the page limit.")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    unsafe { scanner.cancelScan() };
+                    stop = Some((reason.to_string(), Instant::now()));
+                }
+            }
+            Some((reason, since)) if since.elapsed() > CANCEL_GRACE => {
+                return Err(reason.clone());
+            }
+            Some(_) => {}
+        }
+    }
+}
+
+pub fn scan(options: &ScanOptions, mut progress: impl FnMut(Progress)) -> ScanOutcome {
+    let fail = |message: String| ScanOutcome {
+        pages: vec![],
+        error: Some(ScanError::new(message)),
+    };
+    let mtm = match main_thread() {
+        Ok(mtm) => mtm,
+        Err(e) => return fail(e.message),
+    };
+    CANCELLED.store(false, Ordering::Release);
+    let deadline = Instant::now() + options.timeout;
+    let delegate = Delegate::new(mtm);
+    let browser = browse(&delegate, Some(&options.device));
+    let scanner = delegate
+        .events()
+        .devices
+        .iter()
+        .find(|d| device_id(d) == options.device)
+        .cloned();
+    let stop_browsing = || unsafe {
+        browser.stop();
+        browser.setDelegate(None);
+    };
+    let Some(scanner) = scanner else {
+        stop_browsing();
+        return fail("The scanner was not found. Run \"pagescan list\" to see device IDs.".into());
+    };
+    let folder = match temp_folder() {
+        Ok(folder) => folder,
+        Err(e) => {
+            stop_browsing();
+            return fail(format!("Could not create a temporary folder: {e}"));
+        }
+    };
+    let result = open_session(&delegate, &scanner).and_then(|()| {
+        run_scan(
+            &delegate,
+            &scanner,
+            options,
+            &folder,
+            deadline,
+            &mut progress,
+        )
+    });
+    close_session(&delegate, &scanner);
+    stop_browsing();
+    // Decode every page that arrived, in order, even after an error.
+    let files = delegate.events().pages.clone();
+    let mut pages = vec![];
+    let mut error = result.err();
+    for file in &files {
+        match decode_page(file) {
+            Ok(page) => pages.push(output::normalize(page, options.color)),
+            Err(e) => {
+                error.get_or_insert(e);
+                break;
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+    if error.is_none() && pages.is_empty() {
+        error = Some("The scanner returned no pages.".into());
+    }
+    ScanOutcome {
+        pages,
+        error: error.map(ScanError::new),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_choice_maps_to_functional_units() {
+        let flatbed = ICScannerFunctionalUnitType::Flatbed;
+        let feeder = ICScannerFunctionalUnitType::DocumentFeeder;
+        assert_eq!(
+            wanted_unit(&SourceChoice::Auto, &[feeder, flatbed]),
+            Ok(flatbed)
+        );
+        assert_eq!(wanted_unit(&SourceChoice::Auto, &[feeder]), Ok(feeder));
+        assert_eq!(
+            wanted_unit(&SourceChoice::Id("Feeder".into()), &[flatbed, feeder]),
+            Ok(feeder)
+        );
+        assert!(wanted_unit(&SourceChoice::Feeder, &[flatbed]).is_err());
+        assert!(wanted_unit(&SourceChoice::Id("0000\\Root".into()), &[flatbed]).is_err());
+    }
+}

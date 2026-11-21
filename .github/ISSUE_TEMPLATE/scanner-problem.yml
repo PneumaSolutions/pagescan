@@ -1,0 +1,45 @@
+name: Scanner problem
+description: A scanner is not found, a scan fails, or the output is wrong.
+labels: ["bug"]
+body:
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and version
+      placeholder: Windows 11 24H2 x64 / macOS 15.1 (Apple silicon)
+    validations:
+      required: true
+  - type: input
+    id: scanner
+    attributes:
+      label: Scanner model and connection
+      placeholder: Canon LiDE 300, USB / HP LaserJet MFP, network
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: pagescan version
+      description: Output of `pagescan --version`.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command and output
+      description: The exact command and the full JSON it printed. On Windows, please run it again with the environment variable PAGESCAN_DEBUG=1 and include stderr.
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: os-app
+    attributes:
+      label: Does the OS's own scanning app work with this scanner?
+      options:
+        - "Yes"
+        - "No"
+        - Not tried
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else

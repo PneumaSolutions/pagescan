@@ -1,0 +1,31 @@
+name: Scanner works
+description: Tell us a scanner works, so it can be added to the tested list.
+labels: ["tested-hardware"]
+body:
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and version
+    validations:
+      required: true
+  - type: input
+    id: scanner
+    attributes:
+      label: Scanner model and connection (USB or network)
+    validations:
+      required: true
+  - type: checkboxes
+    id: tested
+    attributes:
+      label: What did you test?
+      options:
+        - label: list
+        - label: Flatbed scan
+        - label: Feeder scan
+        - label: Duplex
+        - label: Cancel
+        - label: PNG / JPEG / PDF output
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes

@@ -1,0 +1,36 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
+uses [Semantic Versioning](https://semver.org/).
+
+## [0.1.0] - Unreleased
+
+First public release.
+
+### Added
+
+- `pagescan list` and `pagescan scan` commands that print one JSON object on
+  stdout, as specified in [docs/protocol.md](docs/protocol.md) (protocol
+  version 1).
+- Scan options: DPI from 50 to 1200 with no silent fallback, color or gray,
+  PNG, JPEG or PDF output, source selection (flatbed, feeder or source ID),
+  duplex, file name prefix, timeout, progress lines on stderr, and cancel by
+  writing `cancel` to stdin.
+- Rust library API: `list_scanners`, `scan`, `cancel`, and `output::save`.
+- Windows backend using WIA 2.0, with automatic fallback to WIA 1.0 for
+  devices that WIA 2.0 cannot list or open, such as network scanners using
+  Windows' built-in eSCL driver. Retries for "busy" network scanners.
+  `PAGESCAN_DEBUG=1` prints which interface was used.
+- macOS backend using ImageCaptureCore (USB, shared and Bonjour scanners,
+  flatbed and feeder). **Not yet tested on a Mac or with scanner hardware.**
+
+### Tested
+
+- Windows 11 x64 with an HP Color LaserJet Pro MFP 3301 over eSCL (network),
+  through both WIA 2.0 and WIA 1.0: `list`, and 300 DPI flatbed scans to gray
+  PNG, color PNG and gray PDF (full 2550 x 3507 page).
+- Not yet tested: macOS, Windows arm64, USB scanners, document feeders,
+  duplex, and cancelling a scan in progress.
+
+[0.1.0]: https://github.com/PneumaSolutions/pagescan/releases/tag/v0.1.0

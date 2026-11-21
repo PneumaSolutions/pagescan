@@ -1,16 +1,16 @@
 //! Command-line front end. Every command prints one JSON object on stdout.
 //! Exit codes: 0 success, 1 scan or device error, 2 bad arguments.
-use serde_json::{Value, json};
-use std::{path::PathBuf, process::ExitCode, time::Duration};
-use wia_scan::{
+use pagescan::{
     ColorMode, Progress, ScanOptions, SourceChoice,
     output::{self, Format},
 };
+use serde_json::{Value, json};
+use std::{path::PathBuf, process::ExitCode, time::Duration};
 
 const USAGE: &str = "\
 Usage:
-  wia-scan list
-  wia-scan scan --device ID --out DIR [options]
+  pagescan list
+  pagescan scan --device ID --out DIR [options]
 
 Scan options:
   --dpi N                 Resolution, 50 to 1200 (default 300)
@@ -35,7 +35,7 @@ fn main() -> ExitCode {
             Err(message) => (2, failure(&message)),
         },
         Some("--version" | "-V") => {
-            println!("wia-scan {}", env!("CARGO_PKG_VERSION"));
+            println!("pagescan {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
         Some("--help" | "-h" | "help") => {
@@ -53,7 +53,7 @@ fn failure(message: &str) -> Value {
 }
 
 fn list() -> (u8, Value) {
-    match wia_scan::list_scanners() {
+    match pagescan::list_scanners() {
         Ok(scanners) => (0, json!({ "ok": true, "scanners": scanners })),
         Err(e) => (
             1,
@@ -115,7 +115,7 @@ fn parse_scan(arguments: &[String]) -> Result<ScanCommand, String> {
         }
     }
     if options.device.is_empty() {
-        return Err("--device is required. Run \"wia-scan list\" to see device IDs.".into());
+        return Err("--device is required. Run \"pagescan list\" to see device IDs.".into());
     }
     Ok(ScanCommand {
         options,
@@ -132,13 +132,13 @@ fn scan(command: ScanCommand) -> (u8, Value) {
         let mut line = String::new();
         while std::io::stdin().read_line(&mut line).is_ok_and(|n| n > 0) {
             if line.trim().eq_ignore_ascii_case("cancel") {
-                wia_scan::cancel();
+                pagescan::cancel();
                 return;
             }
             line.clear();
         }
     });
-    let outcome = wia_scan::scan(&command.options, |event| {
+    let outcome = pagescan::scan(&command.options, |event| {
         if command.progress {
             let line = match event {
                 Progress::Percent(n) => json!({ "progress": n }),

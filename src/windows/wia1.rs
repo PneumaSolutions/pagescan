@@ -44,7 +44,7 @@ pub(crate) fn device_ids() -> Result<Vec<(String, String)>> {
             break;
         }
         let storage = storage.ok_or_else(|| error("Invalid scanner information."))?;
-        if crate::wia::is_scanner_type(number(&storage, WIA_DIP_DEV_TYPE)?) {
+        if super::is_scanner_type(number(&storage, WIA_DIP_DEV_TYPE)?) {
             found.push((
                 text(&storage, WIA_DIP_DEV_ID)?,
                 text(&storage, WIA_DIP_DEV_NAME)?,
@@ -112,7 +112,9 @@ fn sources_of(root: &IWiaItem) -> Result<Vec<Wia1Source>> {
         };
         result.push(Wia1Source {
             source: Source {
-                id: text(&storage, WIA_IPA_FULL_ITEM_NAME)?,
+                // Plain IDs: through WIA 1.0 the same device may expose
+                // categorized items on one run and a single item on another.
+                id: kind_id(kind).into(),
                 kind,
                 duplex: kind == SourceKind::Feeder && root_duplex(&root_storage),
             },
@@ -132,15 +134,12 @@ fn sources_of(root: &IWiaItem) -> Result<Vec<Wia1Source>> {
     };
     let capabilities = number(&root_storage, WIA_DPS_DOCUMENT_HANDLING_CAPABILITIES).ok();
     let has = |flag: u32| capabilities.is_none_or(|c| c & flag as i32 != 0);
-    for (flag, kind, id) in [
-        (FLAT, SourceKind::Flatbed, "flatbed"),
-        (FEED, SourceKind::Feeder, "feeder"),
-    ] {
+    for (flag, kind) in [(FLAT, SourceKind::Flatbed), (FEED, SourceKind::Feeder)] {
         // Without the capability property, assume a plain flatbed.
         if has(flag) && (kind == SourceKind::Flatbed || capabilities.is_some()) {
             result.push(Wia1Source {
                 source: Source {
-                    id: id.into(),
+                    id: kind_id(kind).into(),
                     kind,
                     duplex: kind == SourceKind::Feeder && root_duplex(&root_storage),
                 },
@@ -150,6 +149,13 @@ fn sources_of(root: &IWiaItem) -> Result<Vec<Wia1Source>> {
         }
     }
     Ok(result)
+}
+
+fn kind_id(kind: SourceKind) -> &'static str {
+    match kind {
+        SourceKind::Flatbed => "flatbed",
+        SourceKind::Feeder => "feeder",
+    }
 }
 
 fn open(device: &str) -> Result<IWiaItem> {
@@ -224,6 +230,7 @@ fn transfer_page(transfer: &IWiaDataTransfer, callback: &IWiaDataCallback) -> Re
 }
 
 pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> Result<()> {
+    super::debug("scanning through WIA 1.0");
     let root = open(&options.device)?;
     let root_storage: IWiaPropertyStorage = root.cast()?;
     let sources = sources_of(&root)?;
@@ -236,7 +243,9 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
             .iter()
             .find(|s| s.source.kind == SourceKind::Flatbed),
         SourceChoice::Feeder => sources.iter().find(|s| s.source.kind == SourceKind::Feeder),
-        SourceChoice::Id(id) => sources.iter().find(|s| &s.source.id == id),
+        SourceChoice::Id(id) => sources
+            .iter()
+            .find(|s| s.source.id.eq_ignore_ascii_case(id)),
     }
     .ok_or_else(|| error("The scanner does not have the requested source."))?;
     if options.duplex && !chosen.source.duplex {

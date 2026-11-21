@@ -1,129 +1,275 @@
-# wia-scan
+# pagescan
 
-Scan pages from Windows flatbed and document-feeder scanners, from the command
-line or as a Rust library. It talks to scanners through Windows Image
-Acquisition (WIA 2.0), which ships with Windows, so there is no driver, .NET
-runtime or TWAIN layer to install beyond the scanner's own WIA driver.
+Scan pages from flatbed and document-feeder scanners on Windows and macOS,
+from the command line or as a Rust library.
 
-The command-line tool prints one JSON object on stdout for every command, so
-any language can drive it. It was written to be easy to call from screen-reader
-and accessibility tools.
+`pagescan` is a single small executable with no runtime dependencies. Every
+command prints one JSON object, so any language can drive it with a
+subprocess call. It was built for screen-reader and accessibility software
+that needs a dependable "scan a page" button, but it works for anything that
+needs to get pages off a scanner.
 
-## Build
+- **Windows:** WIA 2.0, with an automatic WIA 1.0 fallback. USB scanners
+  and network scanners using Windows' built-in eSCL (AirScan) driver both
+  work. No .NET, TWAIN or extra drivers beyond the scanner's own.
+- **macOS:** ImageCaptureCore, the framework behind Image Capture and
+  Preview. It covers USB, shared and Bonjour (network/AirScan) scanners.
+- **Output:** PNG, JPEG, or a single image PDF. Color or gray, 50 to 1200 DPI.
 
-Requires Rust 1.88 or newer and Windows x64.
+## Status
+
+| Platform | Build | Tested on hardware |
+| --- | --- | --- |
+| Windows x64 | Yes | Yes: an HP Color LaserJet Pro MFP 3301 over eSCL (network), through both WIA 2.0 and WIA 1.0. `list`, plus flatbed scans in gray and color PNG and gray PDF at 300 DPI. |
+| Windows arm64 | Configured in CI (not yet run) | No |
+| macOS (Apple silicon and Intel) | Type-checks | **No. The macOS backend has not been run on a Mac or a scanner yet.** |
+
+Not yet tested anywhere: document feeders, duplex scanning, cancelling a
+scan in progress, and USB scanners. See [QA checklist](#qa-checklist). Bug
+reports with your scanner model are very welcome.
+
+## Install
+
+There are no published packages yet. Build from source with Rust 1.88 or
+newer:
 
 ```
+git clone https://github.com/PneumaSolutions/pagescan
+cd pagescan
 cargo build --release
 ```
 
-The program is `target\release\wia-scan.exe`. It is a single file with no
-runtime dependencies.
+The executable is `target/release/pagescan` (`pagescan.exe` on Windows).
+Copy it anywhere. Once tagged releases exist, prebuilt binaries for Windows
+x64, Windows arm64 and macOS (universal) will be attached to each GitHub
+release.
 
-## Usage
+## Command-line usage
 
-List scanners:
+### List scanners
 
 ```
-wia-scan list
+pagescan list
 ```
 
 ```json
-{"ok":true,"scanners":[{"id":"{6BDD1FC6-810F-11D0-BEC7-08002BE10318}\\0000","name":"Canon LiDE 300","sources":[{"id":"0000\\Root\\Flatbed","kind":"flatbed","duplex":false}]}]}
+{
+  "ok": true,
+  "scanners": [
+    {
+      "id": "SWD\\Escl\\3ebf34d4-7062-4fdc-9f58-9c98295ca96e",
+      "name": "HP Color LaserJet Pro MFP 3301 [0B5F1B]",
+      "sources": [
+        { "id": "SWD\\Escl\\3ebf34d4-7062-4fdc-9f5\\Flatbed", "kind": "flatbed", "duplex": false },
+        { "id": "SWD\\Escl\\3ebf34d4-7062-4fdc-9f5\\Feeder", "kind": "feeder", "duplex": true }
+      ]
+    }
+  ]
+}
 ```
 
-Scan:
+Output is shown pretty-printed here; the tool prints it on one line. No
+scanners gives `"scanners": []`. If one scanner's sources cannot be read,
+that scanner gets an `"error"` field and empty `sources`, and the rest of
+the list is unaffected.
+
+On macOS, `list` waits a few seconds so network scanners have time to appear.
+
+### Scan
 
 ```
-wia-scan scan --device "{6BDD1FC6-810F-11D0-BEC7-08002BE10318}\0000" --dpi 300 --gray --out C:\Scans --format pdf
+pagescan scan --device "SWD\Escl\3ebf34d4-7062-4fdc-9f58-9c98295ca96e" --dpi 300 --gray --format pdf --out C:\Scans
 ```
 
 ```json
 {"ok":true,"pages":1,"files":["C:\\Scans\\scan-20261121-143005.pdf"],"format":"pdf","dpi":300,"color":"gray","error":null,"hresult":null}
 ```
 
-Scan options:
+| Option | Meaning |
+| --- | --- |
+| `--device ID` | Required. A scanner `id` from `list`. |
+| `--out DIR` | Required. Folder for the output files. Created if missing. |
+| `--dpi N` | 50 to 1200, default 300. The scanner must support it exactly; there is no silent fallback, and the error lists the values it does support. |
+| `--color`, `--gray` | Color mode, default color. |
+| `--format png\|jpeg\|pdf` | Default png. PNG and JPEG write one file per page (`PREFIX-001.png`, ...). PDF writes one file (`PREFIX.pdf`). |
+| `--source auto\|flatbed\|feeder\|ID` | Default `auto`: the flatbed if there is one, else the feeder. A source `id` from `list` also works. |
+| `--duplex` | Scan both sides (feeder only). |
+| `--prefix NAME` | File name prefix, default `scan-YYYYMMDD-HHMMSS` (UTC). Existing files are never overwritten. |
+| `--timeout SECONDS` | Give up after this long, default 900. |
+| `--progress` | Print progress as JSON lines on stderr: `{"progress":40}`, `{"page":1}`. |
 
-- `--device ID` (required): a device `id` from `list`.
-- `--out DIR` (required): folder for the output files. Created if missing.
-- `--dpi N`: 50 to 1200, default 300. The scanner must support it exactly;
-  there is no silent fallback. The error lists the values it does support.
-- `--color` or `--gray`: default color.
-- `--format png|jpeg|pdf`: default png. PNG and JPEG write one file per page
-  (`PREFIX-001.png`, `PREFIX-002.png`, ...). PDF writes one file (`PREFIX.pdf`).
-- `--source auto|flatbed|feeder|ID`: default auto, which uses the flatbed if
-  there is one. A source `id` from `list` also works. Source IDs are driver
-  item names for most scanners, or just `flatbed` / `feeder` for devices
-  reached through WIA 1.0.
-- `--duplex`: scan both sides (feeder only).
-- `--prefix NAME`: file name prefix, default `scan-YYYYMMDD-HHMMSS` (UTC).
-  Existing files are never overwritten.
-- `--timeout SECONDS`: default 900.
-- `--progress`: print progress as JSON lines on stderr, such as
-  `{"progress":40}` and `{"page":1}`.
+While a scan runs, writing the line `cancel` to its stdin stops it. Pages
+already finished are still saved.
 
-While a scan runs, writing the line `cancel` to its stdin stops it.
+Exit codes: `0` success, `1` scanner or save error, `2` bad arguments. On
+failure the JSON has `"ok": false` and an `error` message written to be read
+aloud. If a feeder scan stops partway (a paper jam, for example), the
+finished pages are still saved and listed in `files`.
 
-Exit codes: 0 success, 1 scanner or save error, 2 bad arguments. On failure the
-JSON has `"ok": false` and an `error` message written to be read aloud. If a
-feeder scan stops partway (for example, a paper jam), the finished pages are
-still saved and listed in `files`.
+The complete protocol is in [docs/protocol.md](docs/protocol.md).
 
-## Calling it from Python
+## Calling it from other languages
+
+### Python
 
 ```python
 import json
 import subprocess
 
-EXE = r"C:\Tools\wia-scan.exe"
+EXE = "pagescan"  # or a full path, e.g. r"C:\Tools\pagescan.exe"
 
 def run(*args):
     result = subprocess.run([EXE, *args], capture_output=True, text=True)
     return json.loads(result.stdout)
 
-scanners = run("list")
-if not scanners["ok"] or not scanners["scanners"]:
-    raise SystemExit(scanners.get("error") or "No scanner found.")
+found = run("list")
+if not found["ok"] or not found["scanners"]:
+    raise SystemExit(found.get("error") or "No scanner found.")
 
-device = scanners["scanners"][0]["id"]
+device = found["scanners"][0]["id"]
 scan = run("scan", "--device", device, "--dpi", "300", "--gray",
-           "--out", r"C:\Scans", "--format", "png")
+           "--out", "scans", "--format", "png")
 if scan["ok"]:
     print("Scanned", scan["pages"], "page(s):", scan["files"])
 else:
     print("Scan failed:", scan["error"], "Saved:", scan["files"])
 ```
 
-## Using it as a Rust library
+To show progress or offer a Cancel button, start it with `subprocess.Popen`
+and `--progress`. Read JSON lines from stderr, write `cancel\n` to stdin to
+stop, and read the result from stdout when it exits.
 
-```rust
-use wia_scan::{ColorMode, ScanOptions, list_scanners, output, scan};
+### Node.js
 
-let scanner = &list_scanners()?[0];
-let mut options = ScanOptions::new(&scanner.id);
-options.dpi = 300;
-options.color = ColorMode::Gray;
-let outcome = scan(&options, |progress| println!("{progress:?}"));
-let files = output::save(&outcome.pages, "scans".as_ref(), "page", output::Format::Png, 300)?;
+```js
+const { execFile } = require("node:child_process");
+
+function pagescan(args) {
+  return new Promise((resolve, reject) => {
+    execFile("pagescan", args, (error, stdout) => {
+      // Exit code 1 still prints JSON describing the failure.
+      try { resolve(JSON.parse(stdout)); } catch { reject(error); }
+    });
+  });
+}
+
+(async () => {
+  const found = await pagescan(["list"]);
+  if (!found.ok || found.scanners.length === 0) throw new Error(found.error || "No scanner found.");
+  const result = await pagescan(["scan", "--device", found.scanners[0].id,
+                                 "--dpi", "300", "--out", "scans", "--format", "pdf"]);
+  console.log(result.ok ? result.files : result.error);
+})();
 ```
 
-`scan` returns decoded images (`image::DynamicImage`), so you can also process
-pages in memory without saving them. `wia_scan::cancel()` stops a running scan
-from another thread.
+## Using it as a Rust library
 
-## Notes
+```toml
+[dependencies]
+pagescan = { git = "https://github.com/PneumaSolutions/pagescan" }
+```
 
-- Scanning only works on Windows. The crate still builds on other platforms,
-  where `list_scanners` and `scan` return an error; the image, PDF and output
-  helpers work everywhere.
-- Devices are found through both the WIA 2.0 and WIA 1.0 device managers.
-  Some devices, such as network scanners using Windows' built-in eSCL
-  driver, only work through WIA 1.0; the tool falls back to it automatically.
-- Each scan runs in its own thread with its own COM apartment, so the library
-  can be called from any thread, including a GUI thread.
-- Pages are transferred from the driver as bitmaps into a size-limited
-  in-memory stream, then converted to the requested color mode.
+```rust
+use pagescan::{ColorMode, ScanOptions, list_scanners, output, scan};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let scanner = list_scanners()?.into_iter().next().ok_or("no scanner")?;
+    let mut options = ScanOptions::new(scanner.id);
+    options.dpi = 300;
+    options.color = ColorMode::Gray;
+    let outcome = scan(&options, |progress| eprintln!("{progress:?}"));
+    let files = output::save(&outcome.pages, "scans".as_ref(), "page", output::Format::Png, 300)?;
+    println!("{files:?}");
+    if let Some(error) = outcome.error {
+        return Err(error.into());
+    }
+    Ok(())
+}
+```
+
+`scan` returns decoded `image::DynamicImage` pages, so you can process them
+in memory without saving. `pagescan::cancel()` stops a running scan from
+any thread.
+
+Threading: on Windows the library runs each operation on its own thread
+with its own COM apartment, so you can call it from any thread. On macOS,
+call `list_scanners` and `scan` **from the main thread**. ImageCaptureCore
+delivers its callbacks there, and the library runs the main run loop while
+it waits. Calling them from another thread returns an error.
+
+## Troubleshooting
+
+**Windows: "WIA 1.0 vs 2.0."** Windows has two scanner interfaces. Some
+devices only appear through one of them. For example, the built-in eSCL
+driver for network scanners was invisible to WIA 2.0 on a test machine until
+it had been used once, while WIA 1.0 saw it immediately. `pagescan` asks
+both, merges the results, and scans through WIA 2.0 when it can open the
+device, falling back to WIA 1.0 otherwise. Set the environment variable
+`PAGESCAN_DEBUG=1` to print which interface was used on stderr.
+
+**Windows: network (eSCL) scanners.** Make sure the scanner shows up in
+Settings > Bluetooth & devices > Printers & scanners. Right after a scan, a
+network scanner may answer "busy" for a few seconds. `pagescan` retries for
+about 15 seconds before reporting "The scanner is busy."
+
+**Windows: nothing listed.** Check that the "Windows Image Acquisition
+(WIA)" service (`stisvc`) is running and that Windows' own Scan app can see
+the scanner.
+
+**macOS: permissions.** Scanners do not need camera permission, and a
+command-line tool needs no Info.plist or `NSCameraUsageDescription` to use
+ImageCaptureCore for scanners. Network scanners are found over Bonjour. On
+macOS 15 and later, the Local Network privacy setting may apply to the *app*
+that starts `pagescan` (your Python app, Terminal, or an IDE). If network
+scanners do not appear, check System Settings > Privacy & Security > Local
+Network for that app. USB scanners are not affected.
+
+**macOS: scanner not found.** Check that Image Capture.app or Preview
+(File > Import from Scanner) can see it. If the scanner needs a vendor
+driver, install it first. `list` waits about 3 seconds after local devices
+are listed so network scanners can appear; slow networks may need a second
+try.
+
+**macOS: "cannot be opened because the developer cannot be verified."**
+Builds from CI are ad-hoc signed, not notarized. After checking where the
+file came from, remove the quarantine flag with
+`xattr -d com.apple.quarantine pagescan`, or build from source.
+
+**macOS: source IDs.** On macOS, source IDs are always `flatbed` and
+`feeder`.
+
+## QA checklist
+
+Please report results with your OS version and scanner model.
+
+- [ ] `list` finds a USB scanner (Windows, macOS)
+- [ ] `list` finds a network/eSCL scanner (Windows: done; macOS)
+- [ ] Flatbed scan at 150, 300 and 600 DPI, color and gray; the full page comes through
+- [ ] PNG, JPEG and PDF output open correctly; PDF page size matches the paper
+- [ ] Unsupported DPI gives an error listing the supported values
+- [ ] Feeder scan of several pages, in order
+- [ ] Duplex feeder scan
+- [ ] Paper jam or empty feeder mid-scan: finished pages are saved, error is reported
+- [ ] `cancel` on stdin stops a scan; finished pages are saved
+- [ ] `--timeout` stops a stuck scan
+- [ ] Library use from a GUI app's main thread (macOS)
+
+## Origin and credits
+
+pagescan grew out of the scanner component of Accessible Archive, a product
+of Pneuma Solutions. The generic WIA scanning code was extracted, extended
+(WIA 1.0 fallback, color modes, any DPI, output formats, macOS backend) and
+released as open source.
+
+Third-party licenses for the crates pagescan uses are listed in
+[THIRD-PARTY-LICENSES.html](THIRD-PARTY-LICENSES.html).
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). This project follows the
+[Contributor Covenant](CODE_OF_CONDUCT.md). To report a security problem,
+see [SECURITY.md](SECURITY.md).
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. Copyright (c) 2026 Pneuma Solutions. See [LICENSE](LICENSE).

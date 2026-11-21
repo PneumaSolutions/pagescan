@@ -1,9 +1,13 @@
+//! Windows backend: WIA 2.0, with a WIA 1.0 fallback in `wia1`.
+//!
 //! WIA 2.0 scanning. Every call runs on its own thread with a fresh
 //! multithreaded COM apartment, so callers never need to set up COM.
+mod stream;
+mod wia1;
+
 use crate::{
     ColorMode, Device, MAXIMUM_PAGE_BYTES, MAXIMUM_PAGE_PIXELS, MAXIMUM_PAGES, Progress, ScanError,
     ScanOptions, ScanOutcome, Source, SourceChoice, SourceKind, output, resolution,
-    wia_stream::{self, PageBuffer},
 };
 use image::DynamicImage;
 use std::{
@@ -15,6 +19,7 @@ use std::{
     },
     time::Instant,
 };
+use stream::PageBuffer;
 use windows::{
     Win32::{
         Devices::ImageAcquisition::*,
@@ -27,6 +32,13 @@ use windows::{
 };
 
 static CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/// Print a diagnostic line on stderr when PAGESCAN_DEBUG is set.
+pub(crate) fn debug(message: &str) {
+    if std::env::var_os("PAGESCAN_DEBUG").is_some() {
+        eprintln!("pagescan: {message}");
+    }
+}
 
 pub fn cancel() {
     CANCELLED.store(true, Ordering::Release);
@@ -261,7 +273,16 @@ fn wia2_device_ids() -> Result<Vec<(String, String)>> {
 pub fn devices() -> std::result::Result<Vec<Device>, ScanError> {
     on_com_thread(|| {
         let wia2 = wia2_device_ids();
-        let wia1 = crate::wia1::device_ids();
+        let wia1 = wia1::device_ids();
+        let count = |r: &Result<Vec<_>>| match r {
+            Ok(v) => v.len().to_string(),
+            Err(e) => format!("error {e}"),
+        };
+        debug(&format!(
+            "WIA 2.0 devices: {}; WIA 1.0 devices: {}",
+            count(&wia2),
+            count(&wia1)
+        ));
         let mut found = match (wia2, wia1) {
             (Err(e), Err(_)) => return Err(e),
             (wia2, wia1) => {
@@ -281,11 +302,17 @@ pub fn devices() -> std::result::Result<Vec<Device>, ScanError> {
         Ok(found
             .into_iter()
             .map(|(id, name)| {
-                let sources = sources_inner(&id)
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .map(Ok)
-                    .unwrap_or_else(|| crate::wia1::sources(&id));
+                let sources = match sources_inner(&id) {
+                    Ok(sources) if !sources.is_empty() => {
+                        debug(&format!("{id}: sources from WIA 2.0"));
+                        Ok(sources)
+                    }
+                    other => {
+                        let reason = other.err().map(|e| e.to_string()).unwrap_or_default();
+                        debug(&format!("{id}: sources from WIA 1.0 {reason}"));
+                        wia1::sources(&id)
+                    }
+                };
                 match sources {
                     Ok(sources) => Device {
                         id,
@@ -481,7 +508,7 @@ impl IWiaTransferCallback_Impl for Callback_Impl {
         if state.pages.len() >= MAXIMUM_PAGES {
             return Err(error(format!("The scan reached {MAXIMUM_PAGES} pages.")));
         }
-        let (stream, buffer) = wia_stream::create();
+        let (stream, buffer) = stream::create();
         state.stream = Some(buffer);
         Ok(stream)
     }
@@ -498,7 +525,15 @@ fn pick<'a>(
             .or_else(|| sources.first()),
         SourceChoice::Flatbed => sources.iter().find(|(s, _)| s.kind == SourceKind::Flatbed),
         SourceChoice::Feeder => sources.iter().find(|(s, _)| s.kind == SourceKind::Feeder),
-        SourceChoice::Id(id) => sources.iter().find(|(s, _)| &s.id == id),
+        // "flatbed" and "feeder" work as IDs on every backend.
+        SourceChoice::Id(id) => sources.iter().find(|(s, _)| &s.id == id).or_else(|| {
+            let kind = match id.to_ascii_lowercase().as_str() {
+                "flatbed" => SourceKind::Flatbed,
+                "feeder" => SourceKind::Feeder,
+                _ => return None,
+            };
+            sources.iter().find(|(s, _)| s.kind == kind)
+        }),
     };
     found.ok_or_else(|| error("The scanner does not have the requested source."))
 }
@@ -558,16 +593,6 @@ pub(crate) fn configure_image(storage: &IWiaPropertyStorage, options: &ScanOptio
 }
 
 pub fn scan(options: &ScanOptions, mut progress: impl FnMut(Progress)) -> ScanOutcome {
-    if !(resolution::MINIMUM_DPI..=resolution::MAXIMUM_DPI).contains(&options.dpi) {
-        return ScanOutcome {
-            pages: vec![],
-            error: Some(ScanError::new(format!(
-                "DPI must be between {} and {}.",
-                resolution::MINIMUM_DPI,
-                resolution::MAXIMUM_DPI
-            ))),
-        };
-    }
     CANCELLED.store(false, Ordering::Release);
     let (sender, receiver) = mpsc::channel();
     let state = Arc::new(Mutex::new(CaptureState {
@@ -584,12 +609,22 @@ pub fn scan(options: &ScanOptions, mut progress: impl FnMut(Progress)) -> ScanOu
             // Use WIA 2.0 when it can open the device and finds a source;
             // otherwise fall back to WIA 1.0 (for example, eSCL network scanners).
             let wia2 = unsafe { manager()?.CreateDevice(0, &device) }
-                .and_then(|root| Ok((source_items(&root)?, root)))
-                .ok()
-                .filter(|(sources, _)| !sources.is_empty());
-            let Some((sources, _root)) = wia2 else {
-                return crate::wia1::scan(options, &state);
+                .and_then(|root| Ok((source_items(&root)?, root)));
+            let wia2 = match wia2 {
+                Ok((sources, root)) if !sources.is_empty() => Some((sources, root)),
+                Ok(_) => {
+                    debug("WIA 2.0 found no sources; using WIA 1.0");
+                    None
+                }
+                Err(e) => {
+                    debug(&format!("WIA 2.0 open failed ({e}); using WIA 1.0"));
+                    None
+                }
             };
+            let Some((sources, _root)) = wia2 else {
+                return wia1::scan(options, &state);
+            };
+            debug("scanning through WIA 2.0");
             let (source, item) = pick(&sources, &options.source)?;
             configure(options, source, item)?;
             let callback: IWiaTransferCallback = Callback {
