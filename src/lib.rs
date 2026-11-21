@@ -23,7 +23,7 @@ mod ica;
 #[path = "windows/mod.rs"]
 mod wia;
 
-pub use common::{output, pdf, resolution};
+pub use common::{decode, output, pdf, resolution};
 
 pub use image::DynamicImage;
 
@@ -33,6 +33,28 @@ pub const MAXIMUM_PAGE_BYTES: u64 = 1_000_000_000;
 pub const MAXIMUM_PAGE_PIXELS: u64 = 250_000_000;
 /// Largest number of pages accepted in one scan.
 pub const MAXIMUM_PAGES: usize = 500;
+/// Largest total size of the decoded pages of one scan, in bytes. Pages are
+/// held in memory until saved, so this keeps a long feeder scan (or a driver
+/// that never stops sending pages) from exhausting memory. About 150 color
+/// or 450 gray letter pages at 300 DPI.
+pub const MAXIMUM_SCAN_BYTES: u64 = 4_000_000_000;
+
+/// Print a diagnostic line on stderr when PAGESCAN_DEBUG is set.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn debug(message: &str) {
+    if std::env::var_os("PAGESCAN_DEBUG").is_some() {
+        eprintln!("pagescan: {message}");
+    }
+}
+
+/// The deadline for a scan that starts now. A huge timeout cannot overflow.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn deadline(timeout: Duration) -> std::time::Instant {
+    let now = std::time::Instant::now();
+    now.checked_add(timeout)
+        .or_else(|| now.checked_add(Duration::from_secs(365 * 86_400)))
+        .unwrap_or(now)
+}
 
 /// A scanner.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -243,5 +265,22 @@ mod tests {
             serde_json::to_string(&device).unwrap(),
             r#"{"id":"d","name":"n","sources":[{"id":"flatbed","kind":"flatbed","duplex":false}]}"#
         );
+    }
+
+    #[test]
+    fn hostile_driver_strings_are_escaped_in_json() {
+        let device = Device {
+            id: "a\"b\\c".into(),
+            name: "line\nbreak\u{0}\u{1b}[31m\u{2028}".into(),
+            sources: vec![],
+            error: Some("</script>\"}".into()),
+        };
+        let text = serde_json::to_string(&device).unwrap();
+        // One line, no raw control characters, and it round-trips exactly.
+        assert!(!text.chars().any(|c| c.is_control()));
+        let back: Device = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.id, device.id);
+        assert_eq!(back.name, device.name);
+        assert_eq!(back.error, device.error);
     }
 }

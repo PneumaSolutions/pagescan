@@ -25,6 +25,23 @@ First public release.
 - macOS backend using ImageCaptureCore (USB, shared and Bonjour scanners,
   flatbed and feeder). **Not yet tested on a Mac or with scanner hardware.**
 
+### Security
+
+Changes from the pre-release security review (see SECURITY_REVIEW.md):
+
+- Page images from drivers are decoded through one bounded path on both
+  platforms (size checked before decoding, allocation limits), and a scan's
+  decoded pages are capped at 4 GB in total.
+- `--prefix` is checked for path separators, `..`, characters Windows does
+  not allow, and Windows device names. A name clash saves nothing instead of
+  some pages, and a failed save removes what it wrote.
+- macOS temp folder is private (0700, random name) and always removed; only
+  files inside it are decoded.
+- Huge `--timeout` values, non-UTF-8 arguments and closed stdout/stderr no
+  longer panic. A watchdog prints a result if the driver hangs.
+- Release workflow: actions pinned to commit SHAs, write permission only for
+  the job that creates the release. cargo-deny runs in CI.
+
 ### Tested
 
 - Windows 11 x64 with an HP Color LaserJet Pro MFP 3301 over eSCL (network),

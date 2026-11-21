@@ -7,7 +7,6 @@ license = "MIT"
 authors = ["Pneuma Solutions"]
 description = "Scan pages from flatbed and feeder scanners on Windows (WIA) and macOS (ImageCaptureCore), from a JSON-speaking CLI or a Rust library."
 repository = "https://github.com/PneumaSolutions/pagescan"
-homepage = "https://github.com/PneumaSolutions/pagescan"
 readme = "README.md"
 keywords = ["scanner", "wia", "imagecapture", "accessibility", "scanning"]
 categories = ["command-line-utilities", "multimedia::images", "os::windows-apis", "os::macos-apis"]
@@ -41,6 +40,8 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Private (0700), randomly named temp folder for scanned pages.
+tempfile = "3"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std",

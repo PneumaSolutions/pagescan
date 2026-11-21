@@ -116,8 +116,19 @@ Argument errors (exit code 2) only have `ok` and `error`:
 { "ok": false, "error": "--device is required. Run \"pagescan list\" to see device IDs." }
 ```
 
-Files are never overwritten. If a target file exists, saving fails, and
-`error` says so.
+Files are never overwritten. If any target file exists, no file is saved,
+`files` is empty and `error` says so (the pages are still counted in
+`pages`). With the default prefix, the tool instead adds `-2`, `-3`, ... to
+the prefix, so two scans in the same second do not collide. A save that
+fails partway (for example, a full disk) removes the files it had written,
+so `files` always lists exactly the files that exist.
+
+`--prefix` must be 1 to 100 characters with no `/`, `\`, `:`, `*`, `?`,
+`"`, `<`, `>`, `|`, control characters or `..`, must not start with a space
+or end with a space or dot, and must not be a Windows device name such as
+`CON` or `NUL`. Otherwise the result is an argument error (exit code 2).
+
+`--timeout` is 1 to 86400 seconds (0 is treated as 1).
 
 ### Progress (stderr)
 
@@ -135,7 +146,8 @@ JSON. Clients should skip lines they cannot parse.
 
 ### Cancelling
 
-Write the line `cancel` (case-insensitive) to the process's **stdin**. The
+Write the line `cancel` (case-insensitive, surrounding spaces ignored) to
+the process's **stdin**. The
 scan stops as soon as the scanner allows. Pages finished so far are saved
 and listed, and the result has `"ok": false` with an error saying the scan
 was cancelled. Closing stdin does not cancel.
@@ -144,3 +156,16 @@ was cancelled. Closing stdin does not cancel.
 
 `--timeout` limits the whole scan. On macOS, finding the device takes up to
 10 seconds before scanning starts, and that time counts toward the timeout.
+
+If the scanner driver stops responding completely, so that neither the
+timeout nor a cancel can take effect, the tool prints a failure result
+(`"ok": false`, `"files": []`) 60 seconds after the timeout, or 60 seconds
+after `cancel`, and exits with code 1. Pages captured before that point are
+lost in this case.
+
+### Limits
+
+A scan stops with an error, keeping the pages finished so far, when it
+reaches 500 pages or 4 GB of decoded page data (about 150 color or 450 gray
+letter pages at 300 DPI). A single page may be at most 250 megapixels, and
+the driver's data for it at most 1 GB.

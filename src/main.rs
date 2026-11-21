@@ -5,7 +5,24 @@ use pagescan::{
     output::{self, Format},
 };
 use serde_json::{Value, json};
-use std::{path::PathBuf, process::ExitCode, time::Duration};
+use std::{
+    ffi::OsString,
+    io::{BufRead, Read, Write},
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+
+/// Longest accepted `--timeout`, in seconds (one day).
+const MAXIMUM_TIMEOUT_SECONDS: u64 = 86_400;
+/// If the scanner driver stops responding entirely, give up this long after
+/// the timeout (or a cancel request) and still print a JSON result.
+const WATCHDOG_GRACE: Duration = Duration::from_secs(60);
+/// Set by whichever of the main thread and the watchdog prints the result.
+static RESULT_CLAIMED: AtomicBool = AtomicBool::new(false);
+/// Set when "cancel" is read from stdin.
+static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 const USAGE: &str = "\
 Usage:
@@ -20,15 +37,16 @@ Scan options:
                           Paper source (default auto: flatbed if present)
   --duplex                Scan both sides (feeder only)
   --prefix NAME           File name prefix (default scan-YYYYMMDD-HHMMSS)
-  --timeout SECONDS       Give up after this long (default 900)
+  --timeout SECONDS       Give up after this long (default 900, at most 86400)
   --progress              Print progress as JSON lines on stderr
 
 While scanning, a line reading \"cancel\" on stdin stops the scan.
 Output is one JSON object on stdout.";
 
 fn main() -> ExitCode {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let (code, value) = match arguments.first().map(String::as_str) {
+    // args_os: a non-UTF-8 argument must not panic before JSON is printed.
+    let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let (code, value) = match arguments.first().and_then(|a| a.to_str()) {
         Some("list") if arguments.len() == 1 => list(),
         Some("scan") => match parse_scan(&arguments[1..]) {
             Ok(command) => scan(command),
@@ -44,8 +62,21 @@ fn main() -> ExitCode {
         }
         _ => (2, failure(&format!("Unknown or missing command.\n{USAGE}"))),
     };
-    println!("{value}");
+    print_result(&value);
     ExitCode::from(code)
+}
+
+/// Print the one JSON result line. A closed stdout is ignored, not a panic.
+fn print_result(value: &Value) {
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(stdout, "{value}");
+    let _ = stdout.flush();
+}
+
+/// A path as a JSON string. Paths that are not valid Unicode are shown
+/// with replacement characters rather than aborting the output.
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
 }
 
 fn failure(message: &str) -> Value {
@@ -67,10 +98,12 @@ struct ScanCommand {
     out: PathBuf,
     format: Format,
     prefix: String,
+    /// True when `prefix` was generated rather than given with --prefix.
+    default_prefix: bool,
     progress: bool,
 }
 
-fn parse_scan(arguments: &[String]) -> Result<ScanCommand, String> {
+fn parse_scan(arguments: &[OsString]) -> Result<ScanCommand, String> {
     let mut options = ScanOptions::new(String::new());
     let mut out = None;
     let mut format = Format::Png;
@@ -78,14 +111,30 @@ fn parse_scan(arguments: &[String]) -> Result<ScanCommand, String> {
     let mut progress = false;
     let mut iter = arguments.iter();
     while let Some(flag) = iter.next() {
-        let mut value = || {
+        let flag = flag
+            .to_str()
+            .ok_or_else(|| format!("Unknown option {}.", flag.to_string_lossy()))?;
+        // The raw value, for --out, which may be any native path.
+        let mut raw_value = || {
             iter.next()
                 .cloned()
                 .ok_or_else(|| format!("{flag} needs a value."))
         };
-        match flag.as_str() {
+        if flag == "--out" {
+            let path = raw_value()?;
+            if path.is_empty() {
+                return Err("--out needs a folder.".into());
+            }
+            out = Some(PathBuf::from(path));
+            continue;
+        }
+        let mut value = || {
+            raw_value()?
+                .into_string()
+                .map_err(|_| format!("The value of {flag} is not valid text."))
+        };
+        match flag {
             "--device" => options.device = value()?,
-            "--out" => out = Some(PathBuf::from(value()?)),
             "--dpi" => {
                 options.dpi = value()?
                     .parse()
@@ -107,7 +156,13 @@ fn parse_scan(arguments: &[String]) -> Result<ScanCommand, String> {
             "--timeout" => {
                 let seconds: u64 = value()?
                     .parse()
-                    .map_err(|_| "--timeout must be a whole number of seconds.".to_string())?;
+                    .ok()
+                    .filter(|s| *s <= MAXIMUM_TIMEOUT_SECONDS)
+                    .ok_or_else(|| {
+                        format!(
+                            "--timeout must be a whole number of seconds, at most {MAXIMUM_TIMEOUT_SECONDS}."
+                        )
+                    })?;
                 options.timeout = Duration::from_secs(seconds.max(1));
             }
             "--progress" => progress = true,
@@ -117,48 +172,131 @@ fn parse_scan(arguments: &[String]) -> Result<ScanCommand, String> {
     if options.device.is_empty() {
         return Err("--device is required. Run \"pagescan list\" to see device IDs.".into());
     }
+    if let Some(prefix) = &prefix {
+        output::validate_prefix(prefix).map_err(|e| e.to_string())?;
+    }
     Ok(ScanCommand {
         options,
         out: out.ok_or("--out is required.")?,
         format,
+        default_prefix: prefix.is_none(),
         prefix: prefix.unwrap_or_else(output::default_prefix),
         progress,
     })
 }
 
-fn scan(command: ScanCommand) -> (u8, Value) {
-    // Let the caller stop the scan by writing "cancel" to stdin.
-    std::thread::spawn(|| {
-        let mut line = String::new();
-        while std::io::stdin().read_line(&mut line).is_ok_and(|n| n > 0) {
-            if line.trim().eq_ignore_ascii_case("cancel") {
-                pagescan::cancel();
-                return;
+/// Watch stdin for a line reading "cancel". Lines are read in bounded
+/// chunks, and bytes that are not UTF-8 are ignored, not fatal.
+fn watch_stdin_for_cancel(input: impl Read) {
+    let mut input = std::io::BufReader::new(input);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match input.by_ref().take(1024).read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        if String::from_utf8_lossy(&line)
+            .trim()
+            .eq_ignore_ascii_case("cancel")
+        {
+            CANCEL_REQUESTED.store(true, Ordering::Release);
+            pagescan::cancel();
+            return;
+        }
+    }
+}
+
+/// If the driver never returns (so neither the timeout nor a cancel can take
+/// effect), print a failure result and exit, so callers are not left hanging.
+fn start_watchdog(timeout: Duration, format: Format, dpi: u32, color: ColorMode) {
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        let mut cancelled_at = None;
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            if cancelled_at.is_none() && CANCEL_REQUESTED.load(Ordering::Acquire) {
+                cancelled_at = Some(Instant::now());
             }
-            line.clear();
+            let stuck = started.elapsed() > timeout.saturating_add(WATCHDOG_GRACE)
+                || cancelled_at.is_some_and(|at| at.elapsed() > WATCHDOG_GRACE);
+            if stuck && !RESULT_CLAIMED.swap(true, Ordering::AcqRel) {
+                print_result(&json!({
+                    "ok": false,
+                    "pages": 0,
+                    "files": [],
+                    "format": format,
+                    "dpi": dpi,
+                    "color": color,
+                    "error": "The scanner stopped responding. No pages were saved.",
+                    "hresult": null,
+                }));
+                std::process::exit(1);
+            }
         }
     });
+}
+
+/// Save pages. With the default (time-based) prefix, a second scan in the
+/// same second gets `-2`, `-3`, ... instead of failing after scanning.
+fn save_pages(
+    pages: &[pagescan::DynamicImage],
+    command: &ScanCommand,
+) -> std::io::Result<Vec<PathBuf>> {
+    let save = |prefix: &str| {
+        output::save(
+            pages,
+            &command.out,
+            prefix,
+            command.format,
+            command.options.dpi,
+        )
+    };
+    let mut result = save(&command.prefix);
+    if command.default_prefix {
+        for n in 2..100 {
+            match &result {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    result = save(&format!("{}-{n}", command.prefix));
+                }
+                _ => break,
+            }
+        }
+    }
+    result
+}
+
+fn scan(command: ScanCommand) -> (u8, Value) {
+    // Let the caller stop the scan by writing "cancel" to stdin.
+    std::thread::spawn(|| watch_stdin_for_cancel(std::io::stdin()));
+    start_watchdog(
+        command.options.timeout,
+        command.format,
+        command.options.dpi,
+        command.options.color,
+    );
     let outcome = pagescan::scan(&command.options, |event| {
         if command.progress {
             let line = match event {
                 Progress::Percent(n) => json!({ "progress": n }),
                 Progress::PageDone(n) => json!({ "page": n }),
             };
-            eprintln!("{line}");
+            // A closed stderr must not abort the scan.
+            let _ = writeln!(std::io::stderr(), "{line}");
         }
     });
+    if RESULT_CLAIMED.swap(true, Ordering::AcqRel) {
+        // The watchdog already reported failure and is exiting.
+        loop {
+            std::thread::park();
+        }
+    }
     // Save whatever pages were finished, even if the scan stopped early.
-    let saved = output::save(
-        &outcome.pages,
-        &command.out,
-        &command.prefix,
-        command.format,
-        command.options.dpi,
-    );
-    let (files, save_error) = match saved {
+    let (files, save_error) = match save_pages(&outcome.pages, &command) {
         Ok(files) => (files, None),
         Err(e) => (vec![], Some(format!("Could not save pages: {e}"))),
     };
+    let files: Vec<String> = files.iter().map(|p| path_text(p)).collect();
     let error = outcome
         .error
         .as_ref()
@@ -181,8 +319,8 @@ fn scan(command: ScanCommand) -> (u8, Value) {
 mod tests {
     use super::*;
 
-    fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
+    fn args(list: &[&str]) -> Vec<OsString> {
+        list.iter().map(OsString::from).collect()
     }
 
     #[test]
@@ -202,5 +340,58 @@ mod tests {
         assert!(parse_scan(&args(&["--device", "d"])).is_err());
         assert!(parse_scan(&args(&["--device", "d", "--out", "x", "--dpi"])).is_err());
         assert!(parse_scan(&args(&["--device", "d", "--out", "x", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn rejects_hostile_arguments_without_panicking() {
+        let base = ["--device", "d", "--out", "x"];
+        let with = |extra: &[&str]| {
+            let mut all = base.to_vec();
+            all.extend_from_slice(extra);
+            parse_scan(&args(&all))
+        };
+        // A timeout that would overflow Instant arithmetic.
+        assert!(with(&["--timeout", "18446744073709551615"]).is_err());
+        assert!(with(&["--timeout", "86401"]).is_err());
+        assert!(with(&["--timeout", "-1"]).is_err());
+        assert_eq!(
+            with(&["--timeout", "0"]).unwrap().options.timeout,
+            Duration::from_secs(1)
+        );
+        assert!(with(&["--prefix", "../../etc/x"]).is_err());
+        assert!(with(&["--prefix", "NUL"]).is_err());
+        assert!(with(&["--dpi", "99999999999"]).is_err());
+        assert!(parse_scan(&args(&["--device", "d", "--out", ""])).is_err());
+        let command = with(&[]).unwrap();
+        assert!(command.default_prefix);
+        assert!(!with(&["--prefix", "mine"]).unwrap().default_prefix);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_arguments_are_errors_or_native_paths() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = OsString::from_vec(vec![b'a', 0xff, b'b']);
+        let mut list = args(&["--device", "d", "--out"]);
+        list.push(bad.clone());
+        let command = parse_scan(&list).unwrap();
+        assert_eq!(command.out, PathBuf::from(&bad));
+        assert_eq!(path_text(&command.out), "a\u{fffd}b");
+        let mut list = args(&["--out", "x", "--device"]);
+        list.push(bad);
+        assert!(parse_scan(&list).is_err());
+    }
+
+    #[test]
+    fn cancel_is_read_in_bounded_lines() {
+        CANCEL_REQUESTED.store(false, Ordering::Release);
+        watch_stdin_for_cancel(&b"hello\n\xff\xfe\n"[..]);
+        assert!(!CANCEL_REQUESTED.load(Ordering::Acquire));
+        // A long line without a newline neither grows without limit nor
+        // counts as "cancel".
+        let mut long = vec![b'x'; 10_000];
+        long.extend(b"\n  CANCEL \r\n");
+        watch_stdin_for_cancel(&long[..]);
+        assert!(CANCEL_REQUESTED.load(Ordering::Acquire));
     }
 }

@@ -99,9 +99,67 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
+/// Longest accepted file name prefix, in characters.
+pub const MAXIMUM_PREFIX_CHARS: usize = 100;
+
+/// Check that `prefix` is a plain file name part on every platform: no path
+/// separators, no `..`, no characters Windows forbids or control characters,
+/// no Windows device name (`CON`, `NUL`, `COM1`, ...), and no trailing dot or
+/// space (which Windows strips).
+pub fn validate_prefix(prefix: &str) -> io::Result<()> {
+    let invalid = || {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid file name prefix. Use letters, numbers, spaces, dashes or underscores.",
+        ))
+    };
+    if prefix.is_empty()
+        || prefix.chars().count() > MAXIMUM_PREFIX_CHARS
+        || prefix.contains("..")
+        || prefix.ends_with(['.', ' '])
+        || prefix.starts_with(' ')
+        || prefix.chars().any(|c| {
+            c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+    {
+        return invalid();
+    }
+    // Windows treats these names as devices, with or without an extension.
+    let stem = prefix.split('.').next().unwrap_or(prefix).trim_end();
+    let upper = stem.to_ascii_uppercase();
+    let device = matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (upper.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && upper[3..].chars().all(|c| c.is_ascii_digit()))
+        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+            && matches!(&stem[3..], "\u{b9}" | "\u{b2}" | "\u{b3}"));
+    if device {
+        return invalid();
+    }
+    Ok(())
+}
+
+/// The file names [`save`] would write for `count` pages.
+pub fn file_names(prefix: &str, format: Format, count: usize) -> Vec<String> {
+    match format {
+        Format::Pdf => vec![format!("{prefix}.pdf")],
+        Format::Png | Format::Jpeg => {
+            let ext = if format == Format::Jpeg { "jpg" } else { "png" };
+            (1..=count)
+                .map(|i| format!("{prefix}-{i:03}.{ext}"))
+                .collect()
+        }
+    }
+}
+
 /// Save pages into `directory` (created if missing). PNG and JPEG give one
 /// file per page (`prefix-001.png`, ...); PDF gives one file (`prefix.pdf`).
-/// Existing files are never overwritten. Returns the paths written.
+/// Existing files are never overwritten: if any target name exists, nothing
+/// is written and the error kind is [`io::ErrorKind::AlreadyExists`]. If
+/// writing fails partway, the files this call wrote are removed, so an error
+/// always means no files were left behind. Returns the paths written.
 pub fn save(
     pages: &[DynamicImage],
     directory: &Path,
@@ -112,44 +170,74 @@ pub fn save(
     if pages.is_empty() {
         return Ok(vec![]);
     }
-    if prefix.is_empty() || prefix.contains(['/', '\\', ':']) || prefix.contains("..") {
-        return Err(io::Error::other("Invalid file name prefix."));
+    validate_prefix(prefix)?;
+    if directory.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "The output folder is empty.",
+        ));
     }
     fs::create_dir_all(directory)?;
+    let paths: Vec<PathBuf> = file_names(prefix, format, pages.len())
+        .into_iter()
+        .map(|name| directory.join(name))
+        .collect();
+    // Check every name first, so a name clash does not leave some pages saved.
+    if let Some(existing) = paths.iter().find(|p| p.symlink_metadata().is_ok()) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists.", existing.display()),
+        ));
+    }
     let mut written = Vec::new();
-    match format {
-        Format::Pdf => {
-            let jpegs = pages
-                .iter()
-                .map(|p| jpeg(p, dpi))
-                .collect::<io::Result<Vec<_>>>()?;
-            let path = directory.join(format!("{prefix}.pdf"));
-            write_new(&path, &pdf::from_jpegs(&jpegs, dpi)?)?;
-            written.push(path);
-        }
-        Format::Png | Format::Jpeg => {
-            for (i, page) in pages.iter().enumerate() {
-                let (ext, bytes) = if format == Format::Jpeg {
-                    ("jpg", jpeg(page, dpi)?)
-                } else {
-                    let mut bytes = io::Cursor::new(Vec::new());
-                    page.write_to(&mut bytes, image::ImageFormat::Png)
-                        .map_err(io::Error::other)?;
-                    ("png", bytes.into_inner())
-                };
-                let path = directory.join(format!("{prefix}-{:03}.{ext}", i + 1));
-                write_new(&path, &bytes)?;
-                written.push(path);
+    let result = (|| {
+        match format {
+            Format::Pdf => {
+                let jpegs = pages
+                    .iter()
+                    .map(|p| jpeg(p, dpi))
+                    .collect::<io::Result<Vec<_>>>()?;
+                write_new(&paths[0], &pdf::from_jpegs(&jpegs, dpi)?)?;
+                written.push(paths[0].clone());
+            }
+            Format::Png | Format::Jpeg => {
+                for (page, path) in pages.iter().zip(&paths) {
+                    let bytes = if format == Format::Jpeg {
+                        jpeg(page, dpi)?
+                    } else {
+                        let mut bytes = io::Cursor::new(Vec::new());
+                        page.write_to(&mut bytes, image::ImageFormat::Png)
+                            .map_err(io::Error::other)?;
+                        bytes.into_inner()
+                    };
+                    write_new(path, &bytes)?;
+                    written.push(path.clone());
+                }
             }
         }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => Ok(written),
+        Err(e) => {
+            for path in &written {
+                let _ = fs::remove_file(path);
+            }
+            Err(e)
+        }
     }
-    Ok(written)
 }
 
+/// Create `path` (never replacing an existing file or following a symlink at
+/// that name) and write `bytes`. A partly written file is removed.
 fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    if result.is_err() {
+        drop(file);
+        let _ = fs::remove_file(path);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -172,6 +260,81 @@ mod tests {
         assert!(fs::read(&pdf[0]).unwrap().starts_with(b"%PDF"));
         assert!(save(&pages, dir.path(), "a", Format::Png, 300).is_err());
         assert!(save(&pages, dir.path(), "../x", Format::Png, 300).is_err());
+    }
+
+    #[test]
+    fn prefixes_cannot_escape_or_name_devices() {
+        for good in [
+            "scan-20261121-143005",
+            "Letter to Bob",
+            "a.b",
+            "page_1",
+            "r\u{e9}sum\u{e9}",
+            "CONFIG",
+            "COM10",
+        ] {
+            assert!(validate_prefix(good).is_ok(), "{good}");
+        }
+        let long = "x".repeat(MAXIMUM_PREFIX_CHARS + 1);
+        for bad in [
+            "",
+            "..",
+            "../x",
+            "a/b",
+            "a\\b",
+            "C:x",
+            "x:stream",
+            "a*b",
+            "a?b",
+            "a\"b",
+            "a<b",
+            "a|b",
+            "tab\there",
+            "nul\0",
+            "trailing.",
+            "trailing ",
+            " leading",
+            "CON",
+            "con",
+            "NUL.txt",
+            "Com1",
+            "LPT9",
+            "aux .x",
+            "COM\u{b9}",
+            long.as_str(),
+        ] {
+            assert!(validate_prefix(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_clash_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let pages = vec![DynamicImage::new_rgb8(4, 6); 3];
+        // Page 2's name is taken: no page may be written.
+        fs::write(dir.path().join("p-002.png"), b"keep").unwrap();
+        let err = save(&pages, dir.path(), "p", Format::Png, 300).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!dir.path().join("p-001.png").exists());
+        assert!(!dir.path().join("p-003.png").exists());
+        assert_eq!(fs::read(dir.path().join("p-002.png")).unwrap(), b"keep");
+        assert!(save(&pages, Path::new(""), "p", Format::Png, 300).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_at_target_names_are_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        fs::write(&victim, b"secret").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.path().join("s.pdf")).unwrap();
+        let pages = vec![DynamicImage::new_rgb8(4, 6)];
+        assert!(save(&pages, dir.path(), "s", Format::Pdf, 300).is_err());
+        // A dangling link is refused too.
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), dir.path().join("d.pdf")).unwrap();
+        assert!(save(&pages, dir.path(), "d", Format::Pdf, 300).is_err());
+        assert!(!dir.path().join("nowhere").exists());
+        assert_eq!(fs::read(&victim).unwrap(), b"secret");
     }
 
     #[test]

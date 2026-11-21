@@ -7,8 +7,8 @@
 use crate::{
     Progress, ScanOptions, Source, SourceChoice, SourceKind,
     wia::{
-        CaptureState, configure_image, decode_bmp, error, guid, number, set_number, stopped, text,
-        write_number,
+        CaptureState, add_page, configure_image, decode_bmp, error, guid, number, set_number,
+        stopped, text, write_number,
     },
 };
 use std::sync::{Arc, Mutex};
@@ -212,13 +212,9 @@ fn transfer_page(transfer: &IWiaDataTransfer, callback: &IWiaDataCallback) -> Re
         unsafe { file.to_string() }
             .map_err(|e| error(e.to_string()))
             .and_then(|path| {
-                let size = std::fs::metadata(&path)
-                    .map_err(|e| error(e.to_string()))?
-                    .len();
-                if size > crate::MAXIMUM_PAGE_BYTES {
-                    return Err(error("Scanned page exceeded the size limit."));
-                }
-                std::fs::read(&path).map_err(|e| error(e.to_string()))
+                // Bounded while reading, so a file that grows is still capped.
+                crate::decode::read_file(std::path::Path::new(&path))
+                    .map_err(|e| error(e.to_string()))
             })
     } else {
         Err(error("The scanner returned no image."))
@@ -333,10 +329,9 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
             }
         };
         let page = decode_bmp(&bytes)?;
+        drop(bytes);
         let mut state = state.lock().map_err(|e| error(e.to_string()))?;
-        let page = crate::output::normalize(page, state.color);
-        state.pages.push(page);
-        let _ = state.progress.send(Progress::PageDone(state.pages.len()));
+        add_page(&mut state, page)?;
         if !feeder {
             return Ok(());
         }

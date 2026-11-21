@@ -94,8 +94,8 @@ pagescan scan --device "SWD\Escl\3ebf34d4-7062-4fdc-9f58-9c98295ca96e" --dpi 300
 | `--format png\|jpeg\|pdf` | Default png. PNG and JPEG write one file per page (`PREFIX-001.png`, ...). PDF writes one file (`PREFIX.pdf`). |
 | `--source auto\|flatbed\|feeder\|ID` | Default `auto`: the flatbed if there is one, else the feeder. A source `id` from `list` also works. |
 | `--duplex` | Scan both sides (feeder only). |
-| `--prefix NAME` | File name prefix, default `scan-YYYYMMDD-HHMMSS` (UTC). Existing files are never overwritten. |
-| `--timeout SECONDS` | Give up after this long, default 900. |
+| `--prefix NAME` | File name prefix, default `scan-YYYYMMDD-HHMMSS` (UTC). Up to 100 characters, with no path separators, `..`, or characters Windows does not allow in file names. Existing files are never overwritten: if a name is taken, nothing is saved and `error` says so. With the default prefix, a second scan in the same second gets `-2`, `-3`, ... added instead. |
+| `--timeout SECONDS` | Give up after this long, default 900, at most 86400. |
 | `--progress` | Print progress as JSON lines on stderr: `{"progress":40}`, `{"page":1}`. |
 
 While a scan runs, writing the line `cancel` to its stdin stops it. Pages

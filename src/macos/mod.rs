@@ -13,8 +13,8 @@
 //! scan to PNG files in a private temp folder, decode them, then close the
 //! session and delete the folder.
 use crate::{
-    ColorMode, Device, MAXIMUM_PAGE_PIXELS, MAXIMUM_PAGES, Progress, ScanError, ScanOptions,
-    ScanOutcome, Source, SourceChoice, SourceKind, output,
+    ColorMode, Device, MAXIMUM_PAGES, Progress, ScanError, ScanOptions, ScanOutcome, Source,
+    SourceChoice, SourceKind, decode, output,
 };
 use image::DynamicImage;
 use objc2::{
@@ -261,6 +261,27 @@ fn browse(delegate: &Delegate, want: Option<&str>) -> Retained<ICDeviceBrowser> 
     browser
 }
 
+/// Clears the unretained delegate pointers that the browser and scanners
+/// hold, and stops browsing, when dropped. Declared after the `Delegate`, so
+/// it runs first even if a step panics (for example, a library caller's
+/// progress closure), and ImageCaptureCore can never call a freed delegate.
+struct Detach<'a> {
+    browser: &'a ICDeviceBrowser,
+    scanners: &'a [Retained<ICScannerDevice>],
+}
+
+impl Drop for Detach<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            for scanner in self.scanners {
+                scanner.setDelegate(None);
+            }
+            self.browser.stop();
+            self.browser.setDelegate(None);
+        }
+    }
+}
+
 fn open_session(delegate: &Delegate, scanner: &ICScannerDevice) -> Result<(), String> {
     {
         let mut events = delegate.events();
@@ -375,6 +396,10 @@ pub fn devices() -> Result<Vec<Device>, ScanError> {
     let delegate = Delegate::new(mtm);
     let browser = browse(&delegate, None);
     let scanners = delegate.events().devices.clone();
+    let _detach = Detach {
+        browser: &browser,
+        scanners: &scanners,
+    };
     let mut result = vec![];
     for scanner in scanners.iter().take(100) {
         let sources =
@@ -390,10 +415,6 @@ pub fn devices() -> Result<Vec<Device>, ScanError> {
             sources,
             error,
         });
-    }
-    unsafe {
-        browser.stop();
-        browser.setDelegate(None);
     }
     Ok(result)
 }
@@ -480,31 +501,27 @@ fn configure(
     Ok(())
 }
 
-fn temp_folder() -> std::io::Result<PathBuf> {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("pagescan-{}-{nanos}", std::process::id()));
-    std::fs::create_dir(&dir)?;
-    Ok(dir)
+/// A new folder for the scanner to write pages into: random name, mode 0700
+/// (only this user can list or read the pages), deleted when dropped, even
+/// if a later step fails or panics.
+fn temp_folder() -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new().prefix("pagescan-").tempdir()
 }
 
-fn decode_page(path: &Path) -> Result<DynamicImage, String> {
-    let reader = image::ImageReader::open(path)
-        .and_then(|r| r.with_guessed_format())
-        .map_err(|e| e.to_string())?;
-    let (w, h) = image::ImageReader::open(path)
-        .and_then(|r| r.with_guessed_format())
-        .map_err(|e| e.to_string())?
-        .into_dimensions()
-        .map_err(|e| e.to_string())?;
-    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAXIMUM_PAGE_PIXELS {
-        return Err("Scanned page dimensions exceed the supported limit.".into());
+/// Decode a page file the scanner reported. Only regular files directly
+/// inside our temp folder are read, so a bogus URL from the driver cannot
+/// make us read (or later delete) anything else.
+fn decode_page(folder: &Path, path: &Path) -> Result<DynamicImage, String> {
+    let unreadable = || "The scanner reported a page file that could not be read.".to_string();
+    let folder = folder.canonicalize().map_err(|_| unreadable())?;
+    let file = path.canonicalize().map_err(|_| unreadable())?;
+    if file.parent() != Some(folder.as_path())
+        || !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file())
+    {
+        return Err(unreadable());
     }
-    reader
-        .decode()
-        .map_err(|e| format!("Could not read a scanned page: {e}"))
+    let bytes = decode::read_file(&file).map_err(|e| e.to_string())?;
+    decode::page(&bytes, None)
 }
 
 /// Pick the functional unit for the requested source.
@@ -633,7 +650,7 @@ pub fn scan(options: &ScanOptions, mut progress: impl FnMut(Progress)) -> ScanOu
         Err(e) => return fail(e.message),
     };
     CANCELLED.store(false, Ordering::Release);
-    let deadline = Instant::now() + options.timeout;
+    let deadline = crate::deadline(options.timeout);
     let delegate = Delegate::new(mtm);
     let browser = browse(&delegate, Some(&options.device));
     let scanner = delegate
@@ -642,47 +659,49 @@ pub fn scan(options: &ScanOptions, mut progress: impl FnMut(Progress)) -> ScanOu
         .iter()
         .find(|d| device_id(d) == options.device)
         .cloned();
-    let stop_browsing = || unsafe {
-        browser.stop();
-        browser.setDelegate(None);
+    let detach = Detach {
+        browser: &browser,
+        scanners: scanner.as_slice(),
     };
-    let Some(scanner) = scanner else {
-        stop_browsing();
+    let Some(scanner) = scanner.as_ref() else {
         return fail("The scanner was not found. Run \"pagescan list\" to see device IDs.".into());
     };
     let folder = match temp_folder() {
         Ok(folder) => folder,
-        Err(e) => {
-            stop_browsing();
-            return fail(format!("Could not create a temporary folder: {e}"));
-        }
+        Err(e) => return fail(format!("Could not create a temporary folder: {e}")),
     };
-    let result = open_session(&delegate, &scanner).and_then(|()| {
+    let result = open_session(&delegate, scanner).and_then(|()| {
         run_scan(
             &delegate,
-            &scanner,
+            scanner,
             options,
-            &folder,
+            folder.path(),
             deadline,
             &mut progress,
         )
     });
-    close_session(&delegate, &scanner);
-    stop_browsing();
+    close_session(&delegate, scanner);
+    drop(detach);
     // Decode every page that arrived, in order, even after an error.
     let files = delegate.events().pages.clone();
     let mut pages = vec![];
     let mut error = result.err();
-    for file in &files {
-        match decode_page(file) {
-            Ok(page) => pages.push(output::normalize(page, options.color)),
+    for file in files.iter().take(MAXIMUM_PAGES) {
+        let page = decode_page(folder.path(), file)
+            .map(|page| output::normalize(page, options.color))
+            .and_then(|page| decode::check_total(&pages, &page).map(|()| page));
+        match page {
+            Ok(page) => pages.push(page),
             Err(e) => {
                 error.get_or_insert(e);
                 break;
             }
         }
     }
-    let _ = std::fs::remove_dir_all(&folder);
+    // Delete the scanned files now rather than at the end of the function.
+    if let Err(e) = folder.close() {
+        crate::debug(&format!("could not delete the temporary folder: {e}"));
+    }
     if error.is_none() && pages.is_empty() {
         error = Some("The scanner returned no pages.".into());
     }
@@ -711,5 +730,33 @@ mod tests {
         );
         assert!(wanted_unit(&SourceChoice::Feeder, &[flatbed]).is_err());
         assert!(wanted_unit(&SourceChoice::Id("0000\\Root".into()), &[flatbed]).is_err());
+    }
+
+    #[test]
+    fn temp_folder_is_private_and_pages_must_be_inside_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = temp_folder().unwrap();
+        let mode = std::fs::metadata(folder.path())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let mut png = std::io::Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(3, 2)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let inside = folder.path().join("page.png");
+        std::fs::write(&inside, png.get_ref()).unwrap();
+        assert_eq!(decode_page(folder.path(), &inside).unwrap().width(), 3);
+        let other = tempfile::tempdir().unwrap();
+        let outside = other.path().join("page.png");
+        std::fs::write(&outside, png.get_ref()).unwrap();
+        assert!(decode_page(folder.path(), &outside).is_err());
+        let link = folder.path().join("link.png");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(decode_page(folder.path(), &link).is_err());
+        let path = folder.path().to_path_buf();
+        folder.close().unwrap();
+        assert!(!path.exists());
     }
 }

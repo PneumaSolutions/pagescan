@@ -1,12 +1,15 @@
 name: Release
 
 # Push a tag like v0.1.0 to build binaries and create a draft GitHub release.
+# Running it by hand (workflow_dispatch) builds and packages only, as a dry run.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
+# Build jobs only read the repository; the release job gets write access.
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -15,6 +18,7 @@ jobs:
   windows:
     name: Windows ${{ matrix.arch }}
     runs-on: windows-latest
+    timeout-minutes: 45
     strategy:
       matrix:
         include:
@@ -23,7 +27,9 @@ jobs:
           - arch: arm64
             target: aarch64-pc-windows-msvc
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install Rust
         shell: bash
         run: |
@@ -34,21 +40,30 @@ jobs:
         run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Package
         shell: pwsh
+        env:
+          # Passed through the environment, never pasted into the script.
+          REF_NAME: ${{ github.ref_name }}
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
         run: |
-          $name = "pagescan-${{ github.ref_name }}-windows-${{ matrix.arch }}"
+          $name = "pagescan-$env:REF_NAME-windows-$env:ARCH"
           New-Item -ItemType Directory $name | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/pagescan.exe, README.md, LICENSE, CHANGELOG.md, THIRD-PARTY-LICENSES.html $name
+          Copy-Item "target/$env:TARGET/release/pagescan.exe", README.md, LICENSE, CHANGELOG.md, THIRD-PARTY-LICENSES.html $name
           Compress-Archive -Path $name -DestinationPath "$name.zip"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-${{ matrix.arch }}
           path: pagescan-*.zip
+          if-no-files-found: error
 
   macos:
     name: macOS universal
     runs-on: macos-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal
@@ -70,17 +85,22 @@ jobs:
           codesign --force --sign - "$name/pagescan"
           cp README.md LICENSE CHANGELOG.md THIRD-PARTY-LICENSES.html "$name/"
           zip -r "$name.zip" "$name"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-universal
           path: pagescan-*.zip
+          if-no-files-found: error
 
   release:
     name: Draft release
     needs: [windows, macos]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true

@@ -6,12 +6,11 @@ mod stream;
 mod wia1;
 
 use crate::{
-    ColorMode, Device, MAXIMUM_PAGE_BYTES, MAXIMUM_PAGE_PIXELS, MAXIMUM_PAGES, Progress, ScanError,
-    ScanOptions, ScanOutcome, Source, SourceChoice, SourceKind, output, resolution,
+    ColorMode, Device, MAXIMUM_PAGE_BYTES, MAXIMUM_PAGES, Progress, ScanError, ScanOptions,
+    ScanOutcome, Source, SourceChoice, SourceKind, decode, output, resolution,
 };
 use image::DynamicImage;
 use std::{
-    io::Cursor,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -33,12 +32,7 @@ use windows::{
 
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 
-/// Print a diagnostic line on stderr when PAGESCAN_DEBUG is set.
-pub(crate) fn debug(message: &str) {
-    if std::env::var_os("PAGESCAN_DEBUG").is_some() {
-        eprintln!("pagescan: {message}");
-    }
-}
+pub(crate) use crate::debug;
 
 pub fn cancel() {
     CANCELLED.store(true, Ordering::Release);
@@ -225,8 +219,10 @@ fn set_full_area(storage: &IWiaPropertyStorage, dpi: u32) {
     if width <= 0 || height <= 0 {
         return;
     }
-    // Sizes are in thousandths of an inch.
-    let pixels = |size: i32| (i64::from(size) * i64::from(dpi) / 1000) as i32;
+    // Sizes are in thousandths of an inch. Saturate rather than wrap if a
+    // driver reports an absurd bed size.
+    let pixels =
+        |size: i32| i32::try_from(i64::from(size) * i64::from(dpi) / 1000).unwrap_or(i32::MAX);
     let _ = write_number(storage, WIA_IPS_XPOS, 0);
     let _ = write_number(storage, WIA_IPS_YPOS, 0);
     let _ = write_number(storage, WIA_IPS_XEXTENT, pixels(width));
@@ -421,6 +417,10 @@ fn sources_inner(device: &str) -> Result<Vec<Source>> {
 pub(crate) struct CaptureState {
     pub(crate) pages: Vec<DynamicImage>,
     stream: Option<PageBuffer>,
+    /// Why a WIA 2.0 callback stopped the transfer. The callbacks run on a
+    /// COM thread, so the message in the returned error does not reach the
+    /// caller of `Download`; keep it here instead.
+    failure: Option<String>,
     pub(crate) deadline: Instant,
     pub(crate) color: ColorMode,
     pub(crate) progress: mpsc::Sender<Progress>,
@@ -431,20 +431,19 @@ struct Callback {
     state: Arc<Mutex<CaptureState>>,
 }
 
+/// Decode a BMP page from the driver (size checked before pixels are allocated).
 pub(crate) fn decode_bmp(bytes: &[u8]) -> Result<DynamicImage> {
-    let (width, height) =
-        image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Bmp)
-            .into_dimensions()
-            .map_err(io_error)?;
-    // Check dimensions before allocating decoded pixels.
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAXIMUM_PAGE_PIXELS {
-        return Err(error("Scanned page dimensions exceed the supported limit."));
-    }
-    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Bmp);
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAXIMUM_PAGE_PIXELS * 4);
-    reader.limits(limits);
-    reader.decode().map_err(io_error)
+    decode::page(bytes, Some(image::ImageFormat::Bmp)).map_err(error)
+}
+
+/// Normalize a decoded page and add it, unless the scan's pages would then
+/// exceed the total memory limit.
+pub(crate) fn add_page(state: &mut CaptureState, page: DynamicImage) -> Result<()> {
+    let page = output::normalize(page, state.color);
+    decode::check_total(&state.pages, &page).map_err(error)?;
+    state.pages.push(page);
+    let _ = state.progress.send(Progress::PageDone(state.pages.len()));
+    Ok(())
 }
 
 fn finish_page(state: &mut CaptureState) -> Result<()> {
@@ -455,9 +454,7 @@ fn finish_page(state: &mut CaptureState) -> Result<()> {
         let buffer = buffer.lock().map_err(io_error)?;
         decode_bmp(buffer.get_ref())?
     };
-    state.pages.push(output::normalize(page, state.color));
-    let _ = state.progress.send(Progress::PageDone(state.pages.len()));
-    Ok(())
+    add_page(state, page)
 }
 
 pub(crate) fn stopped(state: &CaptureState) -> Option<Error> {
@@ -470,6 +467,12 @@ pub(crate) fn stopped(state: &CaptureState) -> Option<Error> {
     }
 }
 
+/// Record why a callback is stopping the transfer (first reason wins).
+fn remember(state: &mut CaptureState, e: Error) -> Error {
+    state.failure.get_or_insert_with(|| explain(&e));
+    e
+}
+
 impl IWiaTransferCallback_Impl for Callback_Impl {
     fn TransferCallback(&self, _: i32, parameters: *const WiaTransferParams) -> Result<()> {
         if parameters.is_null() {
@@ -478,14 +481,20 @@ impl IWiaTransferCallback_Impl for Callback_Impl {
         let p = unsafe { &*parameters };
         let mut state = self.state.lock().map_err(io_error)?;
         if let Some(e) = stopped(&state) {
-            return Err(e);
+            return Err(remember(&mut state, e));
         }
+        // The driver's own error: reported through Download's result.
         p.hrErrorStatus.ok()?;
         if p.ulTransferredBytes > MAXIMUM_PAGE_BYTES {
-            return Err(error("Scanned page exceeded the size limit."));
+            let e = error("Scanned page exceeded the size limit.");
+            return Err(remember(&mut state, e));
         }
         match p.lMessage as u32 {
-            WIA_TRANSFER_MSG_END_OF_STREAM => finish_page(&mut state)?,
+            WIA_TRANSFER_MSG_END_OF_STREAM => {
+                if let Err(e) = finish_page(&mut state) {
+                    return Err(remember(&mut state, e));
+                }
+            }
             WIA_TRANSFER_MSG_STATUS => {
                 let _ = state
                     .progress
@@ -497,16 +506,19 @@ impl IWiaTransferCallback_Impl for Callback_Impl {
     }
     fn GetNextStream(&self, _: i32, _: &BSTR, _: &BSTR) -> Result<IStream> {
         let mut state = self.state.lock().map_err(io_error)?;
-        if let Some(e) = stopped(&state) {
-            return Err(e);
-        }
-        if state.stream.is_some() {
-            return Err(error(
+        let refusal = if let Some(e) = stopped(&state) {
+            Some(e)
+        } else if state.stream.is_some() {
+            Some(error(
                 "The driver requested another page before completing the current page.",
-            ));
-        }
-        if state.pages.len() >= MAXIMUM_PAGES {
-            return Err(error(format!("The scan reached {MAXIMUM_PAGES} pages.")));
+            ))
+        } else if state.pages.len() >= MAXIMUM_PAGES {
+            Some(error(format!("The scan reached {MAXIMUM_PAGES} pages.")))
+        } else {
+            None
+        };
+        if let Some(e) = refusal {
+            return Err(remember(&mut state, e));
         }
         let (stream, buffer) = stream::create();
         state.stream = Some(buffer);
@@ -598,7 +610,8 @@ pub fn scan(options: &ScanOptions, mut progress: impl FnMut(Progress)) -> ScanOu
     let state = Arc::new(Mutex::new(CaptureState {
         pages: vec![],
         stream: None,
-        deadline: Instant::now() + options.timeout,
+        failure: None,
+        deadline: crate::deadline(options.timeout),
         color: options.color,
         progress: sender,
     }));
@@ -648,11 +661,20 @@ pub fn scan(options: &ScanOptions, mut progress: impl FnMut(Progress)) -> ScanOu
     });
     // The driver may still hold the callback, so take the pages out of the
     // shared state instead of unwrapping it.
-    let (pages, incomplete) = {
+    let (pages, incomplete, failure) = {
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-        (std::mem::take(&mut state.pages), state.stream.is_some())
+        (
+            std::mem::take(&mut state.pages),
+            state.stream.is_some(),
+            state.failure.take(),
+        )
     };
     let error = match result {
+        // Our own reason for stopping (cancel, timeout, limits, bad page).
+        Ok(()) | Err(_) if failure.is_some() => Some(ScanError {
+            message: failure.unwrap_or_default(),
+            hresult: result.err().map(|e| e.code().0 as u32),
+        }),
         Ok(()) if incomplete => Some(ScanError::new(
             "The scanner ended the transfer with an incomplete page.",
         )),
@@ -704,6 +726,7 @@ mod tests {
         let state = Arc::new(Mutex::new(CaptureState {
             pages: vec![],
             stream: None,
+            failure: None,
             deadline: Instant::now() + Duration::from_secs(5),
             color: ColorMode::Gray,
             progress: sender,
@@ -712,7 +735,7 @@ mod tests {
             state: state.clone(),
         }
         .into();
-        let mut bmp = Cursor::new(Vec::new());
+        let mut bmp = std::io::Cursor::new(Vec::new());
         DynamicImage::new_rgb8(2, 3)
             .write_to(&mut bmp, image::ImageFormat::Bmp)
             .unwrap();
@@ -750,6 +773,9 @@ mod tests {
         }
         assert!(unsafe { callback.TransferCallback(0, &end) }.is_err());
         assert_eq!(state.lock().unwrap().pages.len(), 2);
+        // The reason survives even though the error itself goes to the driver.
+        let failure = state.lock().unwrap().failure.clone().unwrap();
+        assert!(failure.contains("scanned page"), "{failure}");
         let done: Vec<_> = receiver
             .try_iter()
             .filter_map(|p| match p {

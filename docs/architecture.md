@@ -5,6 +5,7 @@ src/
   main.rs          CLI: argument parsing, JSON output, stdin cancel thread
   lib.rs           Public API and shared types; dispatches to a backend
   common/          Platform-independent code
+    decode.rs      Bounded decoding of page images from drivers; memory limits
     output.rs      Color normalization, PNG/JPEG encoding, file naming, saving
     pdf.rs         Minimal image-only PDF writer (one JPEG per page)
     resolution.rs  DPI capability checks shared by the backends
@@ -48,9 +49,11 @@ part of the protocol.
   calls `IWiaDataTransfer::idtGetData` once per page with a temp-file
   medium. Network scanners that answer HTTP 503 right after a previous scan
   are retried for about 15 seconds.
-- **Safety limits.** 1 GB per page stream, 250 megapixels per page, 500
+- **Safety limits.** 1 GB per page stream (or WIA 1.0 temp file, bounded
+  while reading), 250 megapixels per page, 500 pages and 4 GB of decoded
   pages per scan, 900 seconds default timeout. Dimensions are checked
-  before pixels are decoded.
+  before pixels are decoded (`common/decode.rs`), and the decoder runs with
+  allocation limits. The same checks apply on macOS.
 - **Resolution.** The DPI must be advertised by the driver (list or range)
   and is read back from both axes after writing, because some drivers change
   one axis when the other is set. There is no silent fallback.
@@ -76,12 +79,14 @@ part of the protocol.
 - **Scanning.** Select the functional unit, set inches, resolution (must be
   in `supportedResolutions`), pixel type, 8-bit depth, and the scan area to
   the bed (`physicalSize`) or feeder `documentSize`; set duplex. Transfer
-  mode is file-based, writing PNG files into a private temp folder.
+  mode is file-based, writing PNG files into a private temp folder
+  (`tempfile`: random name, mode 0700, removed on drop). Only regular files
+  directly inside that folder are decoded, whatever URL the driver reports.
   `didScanToURL` collects each page; `didCompleteScanWithError` ends the
   scan. Progress is polled from `scanProgressPercentDone`. Cancel and
   timeout call `cancelScan` and wait up to 15 s for completion. Pages are
-  decoded, normalized to the requested color mode, and the temp folder is
-  deleted.
+  decoded (at most 500, within the same page and total limits as Windows),
+  normalized to the requested color mode, and the temp folder is deleted.
 
 ## Adding a backend
 
