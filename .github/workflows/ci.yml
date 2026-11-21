@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, paperback-api]
+    branches: [main]
   pull_request:
 
 permissions:
