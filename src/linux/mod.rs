@@ -3,7 +3,11 @@
 //! (eSCL/WSD) scanners and the `test` backend used in CI.
 //!
 //! SANE is not reentrant, so every operation holds [`OPERATION`] from
-//! `sane_init` to `sane_exit`, and runs on the calling thread.
+//! `sane_init` to `sane_exit`. Listing runs on the calling thread. A scan
+//! runs on a thread of its own, which hands pages to the calling thread one
+//! at a time (it waits while the caller is still busy with the last one), so
+//! a backend blocked in `sane_start` or `sane_read` cannot hold the caller
+//! past the timeout or a cancel (see `common::worker`).
 mod ffi;
 mod frame;
 mod sources;
@@ -11,7 +15,10 @@ mod sources;
 use crate::{
     ColorMode, Device, MAXIMUM_PAGES, Progress, ScanError, ScanOptions, ScanOutcome, Source,
     SourceKind,
-    common::delivery::{OnPage, Pages},
+    common::{
+        delivery::{OnPage, Pages},
+        worker::{self, Action, Link, Watchdog},
+    },
     output, resolution,
 };
 use ffi::{Api, SANE_Handle, SANE_Int, SANE_Option_Descriptor, SANE_Parameters, SANE_Word};
@@ -19,31 +26,73 @@ use image::DynamicImage;
 use std::{
     ffi::{CString, c_void},
     sync::{
-        Mutex,
+        Mutex, TryLockError,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 static OPERATION: Mutex<()> = Mutex::new(());
 static CANCELLED: AtomicBool = AtomicBool::new(false);
-/// The open device of the running scan, so [`cancel`] can reach it. Held
-/// while calling `sane_cancel` and while closing, so it is never used after
-/// `sane_close`.
+/// The open device of the running scan, so a scan that does not stop by
+/// itself can be nudged from the calling thread. Held while calling
+/// `sane_cancel` and while closing, so it is never used after `sane_close`.
 static ACTIVE: Mutex<Option<usize>> = Mutex::new(None);
 
 /// Most options and list entries read from one device.
 const MAXIMUM_OPTIONS: SANE_Int = 1000;
 const MAXIMUM_LIST: usize = 256;
 const MAXIMUM_DEVICES: usize = 256;
+/// How long an operation waits for an earlier one to leave SANE, which may
+/// be stuck in a backend that stopped responding.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
 
+/// Only sets a flag: the scan thread sees it between reads (every 256 KB at
+/// most) and calls `sane_cancel` itself, since many backends are not written
+/// for calls from another thread. A scan that has not stopped a few seconds
+/// later is nudged with `sane_cancel` from the calling thread
+/// ([`cancel_from_outside`]).
 pub fn cancel() {
     CANCELLED.store(true, Ordering::Release);
+}
+
+/// `sane_cancel` on the running scan's device, from a thread other than the
+/// scan's: the fallback for a backend blocked in `sane_read`.
+fn cancel_from_outside() {
     let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
     if let (Some(handle), Ok(api)) = (*active, ffi::api()) {
+        crate::debug("the scan did not stop; calling sane_cancel from outside it");
         // SAFETY: the handle is open (ACTIVE is cleared before sane_close,
         // under this lock), and sane_cancel may be called asynchronously.
         unsafe { (api.cancel)(handle as SANE_Handle) };
+    }
+}
+
+/// Take the SANE lock, waiting at most [`LOCK_WAIT`] for an earlier
+/// operation, which may be stuck in a backend that stopped responding.
+fn lock_operation() -> Result<std::sync::MutexGuard<'static, ()>, ScanError> {
+    lock_within(&OPERATION, LOCK_WAIT)
+}
+
+fn lock_within(
+    lock: &'static Mutex<()>,
+    wait: Duration,
+) -> Result<std::sync::MutexGuard<'static, ()>, ScanError> {
+    let started = Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+            Err(TryLockError::WouldBlock) if started.elapsed() < wait => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(ScanError::new(
+                    "An earlier scan is still waiting for the scanner driver. Try again in a moment; if this keeps happening, restart the program.",
+                ));
+            }
+        }
     }
 }
 
@@ -55,7 +104,7 @@ struct Session<'a> {
 
 impl<'a> Session<'a> {
     fn start(api: &'a Api) -> Result<Self, ScanError> {
-        let guard = OPERATION.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = lock_operation()?;
         let mut version: SANE_Int = 0;
         // SAFETY: no authorization callback; SANE stores nothing of ours.
         let status = unsafe { (api.init)(&mut version, None) };
@@ -160,15 +209,19 @@ impl<'a> Handle<'a> {
                 "The scanner has no \"{name}\" setting."
             )));
         };
-        // Multi-word options take a whole array; only the first word is set.
-        let words = (usize::try_from(info.size).unwrap_or(4) / 4).clamp(1, 1024);
+        let Some(words) = info.word_count() else {
+            return Err(ScanError::new(format!(
+                "The scanner's \"{name}\" setting is not a number."
+            )));
+        };
+        // Multi-word options take a whole array; every word is set to `value`.
         let mut buffer = vec![value; words];
         self.control(index, buffer.as_mut_ptr().cast(), &info)
     }
 
     fn get_word(&self, name: &str) -> Option<SANE_Word> {
         let (index, info) = self.find(name)?;
-        let words = (usize::try_from(info.size).unwrap_or(4) / 4).clamp(1, 1024);
+        let words = info.word_count()?;
         let mut buffer = vec![0 as SANE_Word; words];
         // SAFETY: the buffer is `size` bytes, as the descriptor asks.
         let status = unsafe {
@@ -271,6 +324,19 @@ impl OptionInfo {
             }
         }
         info
+    }
+
+    /// Words in a numeric option's value, or `None` for an option that is
+    /// not a number or claims a size the buffer cannot hold, so a value is
+    /// never read or written past the buffer.
+    fn word_count(&self) -> Option<usize> {
+        const WORD: usize = std::mem::size_of::<SANE_Word>();
+        let size = usize::try_from(self.size).ok()?;
+        (matches!(self.kind, ffi::TYPE_INT | ffi::TYPE_FIXED)
+            && size >= WORD
+            && size % WORD == 0
+            && size / WORD <= 1024)
+            .then_some(size / WORD)
     }
 
     /// Resolution choices as whole DPI.
@@ -385,13 +451,50 @@ fn display_name(id: &str, vendor: &str, model: &str) -> String {
     }
 }
 
+/// What the scan thread tells the calling thread.
+enum Message {
+    /// The scan holds the SANE lock, so a cancel from now on is meant for it.
+    Started,
+    Percent(i32),
+    Page(DynamicImage),
+    Done(Result<(), ScanError>),
+}
+
 pub fn scan(
     options: &ScanOptions,
     mut progress: impl FnMut(Progress),
     on_page: Option<OnPage<'_>>,
 ) -> ScanOutcome {
     let mut pages = Pages::new(on_page);
-    let result = scan_into(options, &mut pages, &mut progress);
+    let deadline = crate::deadline(options.timeout);
+    // One message in flight: the scan thread waits while the caller is busy
+    // with a page, so a slow caller holds one page, not a growing queue.
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let link = Link::default();
+    let thread_options = options.clone();
+    let guard = link.worker_guard();
+    let spawned = std::thread::Builder::new()
+        .name("pagescan-sane".into())
+        .spawn(move || {
+            let _guard = guard;
+            let result = scan_thread(&thread_options, deadline, &sender);
+            let _ = sender.send(Message::Done(result));
+        });
+    let result = match spawned {
+        Err(e) => Err(ScanError::new(format!(
+            "Could not start the scan thread: {e}"
+        ))),
+        Ok(thread) => {
+            let (result, finished) = wait(&receiver, deadline, &mut pages, &mut progress);
+            drop(receiver);
+            if finished {
+                let _ = thread.join();
+            } else {
+                link.abandon();
+            }
+            result
+        }
+    };
     let error = match result {
         Ok(()) if pages.count() == 0 => Some(ScanError::new("The scanner returned no pages.")),
         Ok(()) => None,
@@ -405,6 +508,64 @@ pub fn scan(
     }
 }
 
+/// Take the scan thread's messages until it is done, or until the watchdog
+/// gives up on it. Returns how the scan ended and whether the thread did.
+fn wait(
+    receiver: &mpsc::Receiver<Message>,
+    deadline: Instant,
+    pages: &mut Pages<'_>,
+    progress: &mut impl FnMut(Progress),
+) -> (Result<(), ScanError>, bool) {
+    let mut watchdog = Watchdog::new(deadline);
+    let mut started = false;
+    loop {
+        match receiver.recv_timeout(Duration::from_millis(100)) {
+            Ok(Message::Started) => started = true,
+            Ok(Message::Percent(percent)) => progress(Progress::Percent(percent)),
+            Ok(Message::Page(page)) => {
+                if let Err(e) = pages.accept(page, |n| progress(Progress::PageDone(n))) {
+                    // Stop the scan thread at its next read.
+                    CANCELLED.store(true, Ordering::Release);
+                    return (Err(ScanError::new(e)), finish_soon(receiver));
+                }
+            }
+            Ok(Message::Done(result)) => return (result, true),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return (
+                    Err(ScanError::new("The scanner thread stopped unexpectedly.")),
+                    true,
+                );
+            }
+        }
+        // A cancel counts only once this scan holds the lock; before that it
+        // may have been meant for the scan before.
+        let cancelled = started && CANCELLED.load(Ordering::Acquire);
+        match watchdog.check(Instant::now(), cancelled) {
+            Action::Wait => {}
+            Action::Nudge => cancel_from_outside(),
+            Action::Abandon => {
+                crate::debug("the scan thread did not stop; leaving it");
+                return (Err(ScanError::new(watchdog.reason(cancelled))), false);
+            }
+        }
+    }
+}
+
+/// After the caller stopped taking pages: give the scan thread a moment to
+/// end, dropping what it still sends. True if it did.
+fn finish_soon(receiver: &mpsc::Receiver<Message>) -> bool {
+    let until = Instant::now() + worker::NUDGE_AFTER;
+    while let Some(left) = until.checked_duration_since(Instant::now()) {
+        match receiver.recv_timeout(left) {
+            Ok(Message::Done(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => return true,
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+        }
+    }
+    false
+}
+
 fn stop_reason(deadline: Instant) -> Option<ScanError> {
     if CANCELLED.load(Ordering::Acquire) {
         Some(ScanError::new("The scan was cancelled."))
@@ -415,17 +576,20 @@ fn stop_reason(deadline: Instant) -> Option<ScanError> {
     }
 }
 
-fn scan_into(
+/// On the scan thread: the whole SANE session, sending each page to the
+/// calling thread. Stops when the caller stops listening.
+fn scan_thread(
     options: &ScanOptions,
-    pages: &mut Pages<'_>,
-    progress: &mut impl FnMut(Progress),
+    deadline: Instant,
+    sender: &mpsc::SyncSender<Message>,
 ) -> Result<(), ScanError> {
-    let deadline = crate::deadline(options.timeout);
+    let gone = || ScanError::new("The scan was stopped.");
     let api = ffi::api()?;
     let session = Session::start(api)?;
     // Cleared only once this scan holds the SANE lock, so a cancel meant for
     // a scan still running is not lost or carried over.
     CANCELLED.store(false, Ordering::Release);
+    sender.send(Message::Started).map_err(|_| gone())?;
     let handle = Handle::open(&session, &options.device)?;
     let names = source_names(&handle);
     let feeder = configure(&handle, options, &names)?;
@@ -433,29 +597,38 @@ fn scan_into(
     if let Some(reason) = stop_reason(deadline) {
         return Err(reason);
     }
+    let mut count = 0;
     loop {
         // SAFETY: the handle is open.
         let status = unsafe { (api.start)(handle.raw) };
         match status {
             ffi::STATUS_GOOD => {}
             // A feeder that runs out after some pages has finished normally.
-            ffi::STATUS_NO_DOCS if feeder && pages.count() > 0 => return Ok(()),
+            ffi::STATUS_NO_DOCS if feeder && count > 0 => return Ok(()),
             ffi::STATUS_CANCELLED => {
                 return Err(
                     stop_reason(deadline).unwrap_or_else(|| ScanError::new(ffi::explain(status)))
                 );
             }
-            _ => return Err(ScanError::new(ffi::explain(status))),
+            _ => {
+                return Err(
+                    stop_reason(deadline).unwrap_or_else(|| ScanError::new(ffi::explain(status)))
+                );
+            }
         }
-        let page = read_page(&handle, deadline, progress)?;
+        let page = read_page(&handle, deadline, &mut |event| {
+            if let Progress::Percent(percent) = event {
+                // Dropped rather than waited for if the caller is busy.
+                let _ = sender.try_send(Message::Percent(percent));
+            }
+        })?;
         let page = output::normalize(page, options.color);
-        pages
-            .accept(page, |n| progress(Progress::PageDone(n)))
-            .map_err(ScanError::new)?;
+        sender.send(Message::Page(page)).map_err(|_| gone())?;
+        count += 1;
         if !feeder {
             return Ok(());
         }
-        if pages.count() >= MAXIMUM_PAGES {
+        if count >= MAXIMUM_PAGES {
             return Err(ScanError::new(format!(
                 "The scan reached {MAXIMUM_PAGES} pages."
             )));

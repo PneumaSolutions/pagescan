@@ -129,3 +129,37 @@ fn duplex_on_a_one_sided_feeder_is_refused() {
     let outcome = crate::scan(&options, |_| {});
     assert!(outcome.error.unwrap().message.contains("both sides"));
 }
+
+#[test]
+fn numeric_options_must_be_numbers_of_a_size_the_buffer_holds() {
+    let info = |kind, size| OptionInfo {
+        kind,
+        size,
+        ..OptionInfo::default()
+    };
+    assert_eq!(info(ffi::TYPE_INT, 4).word_count(), Some(1));
+    assert_eq!(info(ffi::TYPE_FIXED, 8).word_count(), Some(2));
+    assert_eq!(info(ffi::TYPE_STRING, 4).word_count(), None);
+    assert_eq!(info(ffi::TYPE_INT, 0).word_count(), None);
+    assert_eq!(info(ffi::TYPE_INT, -4).word_count(), None);
+    assert_eq!(info(ffi::TYPE_INT, 6).word_count(), None);
+    assert_eq!(info(ffi::TYPE_INT, 4 * 1025).word_count(), None);
+}
+
+#[test]
+fn a_scan_waits_only_so_long_for_one_stuck_in_sane() {
+    // Something else holds the lock (as a scan thread stuck in a backend
+    // would hold SANE's): the next operation gives up with an error instead
+    // of hanging.
+    static LOCK: Mutex<()> = Mutex::new(());
+    let wait = Duration::from_millis(300);
+    let held = LOCK.lock().unwrap();
+    let started = Instant::now();
+    let Err(error) = lock_within(&LOCK, wait) else {
+        panic!("taken while held")
+    };
+    assert!(started.elapsed() >= wait);
+    assert!(error.message.contains("earlier scan"), "{}", error.message);
+    drop(held);
+    assert!(lock_within(&LOCK, wait).is_ok());
+}

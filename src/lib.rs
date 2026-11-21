@@ -313,15 +313,21 @@ fn scan_into(
 }
 
 /// Number of threads still blocked in a scanner driver after
-/// [`list_scanners`] gave up waiting for them (Windows only; always 0
-/// elsewhere). They share nothing with the caller, but they do not end on
-/// their own, so a program that is about to exit should not wait for them.
+/// [`list_scanners`] (Windows) or [`scan`] (Windows and Linux) gave up
+/// waiting for them; always 0 on macOS. They share nothing with the caller,
+/// but they may never end, so a program that is about to exit should not
+/// wait for them. On Linux, while one holds SANE, a new scan or listing
+/// waits about 10 seconds for it and then fails with an error saying so.
 pub fn stuck_driver_threads() -> usize {
     #[cfg(windows)]
     {
-        common::listing::running_threads()
+        common::listing::running_threads() + common::worker::abandoned_threads()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        common::worker::abandoned_threads()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         0
     }
