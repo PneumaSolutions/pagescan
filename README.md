@@ -71,7 +71,10 @@ pagescan list
 Output is shown pretty-printed here; the tool prints it on one line. No
 scanners gives `"scanners": []`. If one scanner's sources cannot be read,
 that scanner gets an `"error"` field and empty `sources`, and the rest of
-the list is unaffected.
+the list is unaffected. This includes a driver that does not answer: each
+scanner gets about 8 seconds, so `list` finishes even if one driver hangs.
+On Windows, a network scanner listed through both Windows' eSCL driver and
+the manufacturer's driver is shown once.
 
 On macOS, `list` waits a few seconds so network scanners have time to appear.
 

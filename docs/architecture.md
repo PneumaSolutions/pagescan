@@ -9,8 +9,10 @@ src/
     output.rs      Color normalization, PNG/JPEG encoding, file naming, saving
     pdf.rs         Minimal image-only PDF writer (one JPEG per page)
     resolution.rs  DPI capability checks shared by the backends
+    listing.rs     Per-device deadlines and duplicate removal for `list`
   windows/         Windows backend (compiled only on Windows)
     mod.rs         WIA 2.0: enumeration, configuration, IWiaTransfer download
+    pnp.rs         Plug and Play container IDs, to spot duplicate devices
     wia1.rs        WIA 1.0 fallback: IWiaDevMgr, IWiaItem, IWiaDataTransfer
     stream.rs      Size-bounded in-memory IStream that WIA 2.0 writes pages into
   macos/           macOS backend (compiled only on macOS)
@@ -35,7 +37,24 @@ part of the protocol.
 - **Threading.** Each operation runs on a fresh thread that enters a
   multithreaded COM apartment, so callers never deal with COM. Progress
   events are sent over a channel and delivered to the caller's closure on
-  the calling thread.
+  the calling thread. `list` is the exception (next item).
+- **Listing with deadlines.** `list` enumerates devices on one thread (15 s
+  limit), then reads each device's sources on its own detached thread, in
+  its own COM apartment, waiting at most 8 s in total
+  (`common/listing.rs`). A device that misses the deadline is reported
+  with no sources and an `error`; its thread is abandoned. Only an owned
+  device ID goes into a worker and only plain data comes out, so no COM
+  pointer crosses threads, and an abandoned worker keeps its COM objects
+  (they are leaked, not freed, if the process ends first).
+  `stuck_driver_threads()` counts such workers, and the CLI then ends with
+  `TerminateProcess` right after printing, so a thread stuck in a driver
+  cannot delay exit. Debug builds read `PAGESCAN_TEST_HANG=text` to
+  simulate a driver that hangs for device IDs containing `text`.
+- **Duplicates.** The same network scanner can appear through Windows'
+  eSCL driver and the vendor's WIA driver. `pnp.rs` maps each WIA ID
+  (device instance ID or driver key) to its Plug and Play container ID,
+  and `listing::remove_duplicates` keeps one entry per container when an
+  eSCL device is involved: the one that answered, else eSCL.
 - **Enumeration.** Devices are read from both `IWiaDevMgr2` (WIA 2.0) and
   `IWiaDevMgr` (WIA 1.0) and merged by ID. Some devices, notably Windows'
   built-in eSCL driver for network scanners, can be invisible to WIA 2.0

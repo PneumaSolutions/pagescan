@@ -43,6 +43,8 @@ No High findings. Apart from finding 17 (a dangling delegate after a panic), no 
 | 19 | Info | Output files use the default umask | Open |
 | 20 | Info | macOS delegate: a re-entrant callback would panic | Open |
 | 21 | Info | Release binaries are not code-signed, notarized or attested | Decision |
+| 22 | Medium | `list` hung while one device's driver never answered | Fixed (follow-up, see below) |
+| 23 | Info | A library caller that calls `list_scanners` repeatedly with a permanently hung driver leaks one thread per call | Open |
 
 ## Findings and fixes
 
@@ -272,11 +274,45 @@ including unwinding.
   the one-line protocol. Test: `hostile_driver_strings_are_escaped_in_json`.
 - No network listeners, no outbound connections, no telemetry, no secrets
   or keys in the repository or workflows. The only environment variable
-  read is `PAGESCAN_DEBUG`.
+  read is `PAGESCAN_DEBUG` (and, in debug builds only, `PAGESCAN_TEST_HANG`).
 - PDF writer: built only from JPEGs pagescan itself encoded; offsets and
   lengths are computed, not parsed.
 - `--out` is the user's chosen folder and is used as given (it may be
   anywhere the user can write); that is by design, not traversal.
+
+## Follow-up: 22. Medium: one hung driver hangs `list`
+
+Found in testing on Windows: `list` read every device's sources on one
+thread joined with `thread::scope`, so a driver that never returned (HP's
+vendor WIA driver for a network MFP, listed alongside the eSCL device)
+hung the whole command for minutes. The scan watchdog (5) does not cover
+`list`.
+
+Fix: `common/listing.rs`. Enumeration runs on a detached thread with a
+15 s limit, and each device's sources on its own detached thread, in its
+own COM apartment, with an 8 s shared deadline. Checked for the new code:
+
+- No COM pointer crosses threads. A worker receives an owned `String` ID
+  and returns `Result<Vec<Source>, String>`; every COM object is created
+  and released on the worker, after its `Apartment` guard (declared first,
+  dropped last).
+- An abandoned worker owns everything it touches. The caller only drops
+  its channel receiver; a late `send` fails and is ignored. Nothing the
+  worker uses is freed by another thread; if the process ends first, its
+  COM references are leaked with the process, never released twice.
+- The CLI flushes stdout and calls `TerminateProcess` when
+  `stuck_driver_threads()` is non-zero, so DLL detach code cannot wait on
+  state a stuck thread holds. stdout is flushed before; stderr is
+  unbuffered.
+- At most 101 worker threads per `list` (100 devices, capped as before).
+- `pnp.rs`: fixed-size buffers passed as slices (the API is told their
+  size), UTF-16 read up to the first NUL, property type checked before the
+  16-byte GUID is read, the device list destroyed by a drop guard.
+- `PAGESCAN_TEST_HANG` is read only in debug builds (`cfg!(debug_assertions)`).
+- Duplicate removal only drops entries when an eSCL device shares a
+  container ID with another (or, without container IDs, an identical name
+  with a non-eSCL device), so different scanners are not merged. Tests:
+  `different_scanners_are_never_merged` and the other `listing` tests.
 
 ## Open items
 
@@ -305,6 +341,12 @@ including unwinding.
     `release` environment with required reviewers; and GitHub artifact
     attestations (`actions/attest-build-provenance`, needs `id-token:
     write` and `attestations: write` on the release job only).
+
+23. **Info: thread per hung `list` call.** An abandoned worker stays
+    blocked as long as the driver does. A long-running program that calls
+    `list_scanners` repeatedly while a driver is permanently hung gains one
+    blocked thread per call. Restarting the WIA service or the program
+    clears them. The CLI is unaffected (one call per process).
 
 Before the repository goes public, also enable **private vulnerability
 reporting** (Settings > Code security), which SECURITY.md relies on, and

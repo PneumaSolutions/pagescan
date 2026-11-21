@@ -62,7 +62,33 @@ Success:
 | `scanners[].sources[].id` | string | Pass to `scan --source`. Windows (WIA 2.0): the driver's item name. Windows (WIA 1.0) and macOS: `flatbed` or `feeder`. On every platform, `flatbed` and `feeder` are also accepted by `--source`. |
 | `scanners[].sources[].kind` | `"flatbed"` or `"feeder"` | |
 | `scanners[].sources[].duplex` | bool | Feeder can scan both sides. Always false for flatbeds. |
-| `scanners[].error` | string | Optional. Present only when this scanner's sources could not be read. |
+| `scanners[].error` | string | Optional. Present only when this scanner's sources could not be read, including when its driver did not respond in time (see below). |
+
+### Timing and unresponsive drivers
+
+`list` waits at most about 8 seconds for each scanner's sources. Scanners
+are asked in parallel, so the whole command normally finishes within about
+10 seconds even when a driver hangs (asking Windows for the device list
+itself is limited to 15 seconds; if that runs out, `list` fails with
+`"ok": false` and `"hresult": null`). A scanner whose driver does not
+answer in time is still listed, with `"sources": []` and an `error` such
+as "The scanner driver did not respond. ...". Clients should show such a
+scanner as unavailable rather than offering to scan with it; running `list`
+again later may succeed. No new fields were added for this: it uses the
+existing optional `error` field.
+
+### Duplicates (Windows)
+
+Windows can list one network scanner twice: through its built-in eSCL
+driver (`SWD\Escl\...` IDs) and through the manufacturer's WIA driver
+(`{6BDD1FC6-...}\000N` IDs), sometimes on one run and not the next.
+`list` shows such a scanner once. Two entries count as the same scanner
+only if at least one is an eSCL device and they share a Plug and Play
+container ID (or, when a container ID is unknown, one is eSCL, the other is
+not, and their names are identical). The entry kept is the one that
+returned sources, and if both did, the eSCL one. Clients that saved a
+device ID from an earlier run should be ready for it to be missing and
+pick the scanner again from `list`.
 
 Failure (the device list itself could not be read):
 

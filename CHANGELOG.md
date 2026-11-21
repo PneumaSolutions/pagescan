@@ -17,13 +17,29 @@ First public release.
   PNG, JPEG or PDF output, source selection (flatbed, feeder or source ID),
   duplex, file name prefix, timeout, progress lines on stderr, and cancel by
   writing `cancel` to stdin.
-- Rust library API: `list_scanners`, `scan`, `cancel`, and `output::save`.
+- Rust library API: `list_scanners`, `scan`, `cancel`, `stuck_driver_threads`,
+  and `output::save`.
 - Windows backend using WIA 2.0, with automatic fallback to WIA 1.0 for
   devices that WIA 2.0 cannot list or open, such as network scanners using
   Windows' built-in eSCL driver. Retries for "busy" network scanners.
   `PAGESCAN_DEBUG=1` prints which interface was used.
 - macOS backend using ImageCaptureCore (USB, shared and Bonjour scanners,
   flatbed and feeder). **Not yet tested on a Mac or with scanner hardware.**
+
+### Fixed
+
+- `pagescan list` could hang for minutes on Windows when a scanner's driver
+  never answered. Seen with an HP Color LaserJet Pro MFP 3301, which
+  Windows sometimes lists a second time through HP's own WIA driver;
+  reading that device's sources hung. Each device's sources are now read
+  on its own thread with an 8 second deadline (15 seconds for listing the
+  devices), and a device that misses it is listed with `"sources": []` and
+  an `error`. The CLI exits right after printing, even if a driver thread
+  is still stuck.
+- The same network scanner seen through Windows' eSCL driver and a vendor
+  WIA driver is listed once (matched by Plug and Play container ID, or by
+  identical name when that is unknown; only when one of them is eSCL). The
+  one that answered is kept, and eSCL if both did.
 
 ### Security
 

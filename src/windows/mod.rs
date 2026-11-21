@@ -2,12 +2,13 @@
 //!
 //! WIA 2.0 scanning. Every call runs on its own thread with a fresh
 //! multithreaded COM apartment, so callers never need to set up COM.
+mod pnp;
 mod stream;
 mod wia1;
 
 use crate::{
     ColorMode, Device, MAXIMUM_PAGE_BYTES, MAXIMUM_PAGES, Progress, ScanError, ScanOptions,
-    ScanOutcome, Source, SourceChoice, SourceKind, decode, output, resolution,
+    ScanOutcome, Source, SourceChoice, SourceKind, common::listing, decode, output, resolution,
 };
 use image::DynamicImage;
 use std::{
@@ -60,19 +61,6 @@ impl Drop for Apartment {
             CoUninitialize();
         }
     }
-}
-
-/// Run `work` on a new thread inside its own COM apartment.
-fn on_com_thread<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
-    std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                let _apartment = Apartment::enter()?;
-                work()
-            })
-            .join()
-            .unwrap_or_else(|_| Err(error("The scanner thread stopped unexpectedly.")))
-    })
 }
 
 struct Property(PROPVARIANT);
@@ -264,69 +252,120 @@ fn wia2_device_ids() -> Result<Vec<(String, String)>> {
     Ok(found)
 }
 
-/// Scanners from both the WIA 2.0 and WIA 1.0 managers. Each device's
-/// sources come from WIA 2.0 when it can open the device, otherwise WIA 1.0.
-pub fn devices() -> std::result::Result<Vec<Device>, ScanError> {
-    on_com_thread(|| {
-        let wia2 = wia2_device_ids();
-        let wia1 = wia1::device_ids();
-        let count = |r: &Result<Vec<_>>| match r {
-            Ok(v) => v.len().to_string(),
-            Err(e) => format!("error {e}"),
-        };
-        debug(&format!(
-            "WIA 2.0 devices: {}; WIA 1.0 devices: {}",
-            count(&wia2),
-            count(&wia1)
-        ));
-        let mut found = match (wia2, wia1) {
-            (Err(e), Err(_)) => return Err(e),
-            (wia2, wia1) => {
-                let mut found = wia2.unwrap_or_default();
-                for (id, name) in wia1.unwrap_or_default() {
-                    if !found
-                        .iter()
-                        .any(|(known, _)| known.eq_ignore_ascii_case(&id))
-                    {
-                        found.push((id, name));
-                    }
+/// How long `list` waits for Windows to list the devices themselves.
+const ENUMERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Scanners known to WIA 2.0 or WIA 1.0, merged by ID, with what Plug and
+/// Play knows about each. Runs inside a COM apartment.
+fn candidates() -> Result<Vec<listing::Candidate>> {
+    let wia2 = wia2_device_ids();
+    let wia1 = wia1::device_ids();
+    let count = |r: &Result<Vec<_>>| match r {
+        Ok(v) => v.len().to_string(),
+        Err(e) => format!("error {e}"),
+    };
+    debug(&format!(
+        "WIA 2.0 devices: {}; WIA 1.0 devices: {}",
+        count(&wia2),
+        count(&wia1)
+    ));
+    let mut found = match (wia2, wia1) {
+        (Err(e), Err(_)) => return Err(e),
+        (wia2, wia1) => {
+            let mut found = wia2.unwrap_or_default();
+            for (id, name) in wia1.unwrap_or_default() {
+                if !found
+                    .iter()
+                    .any(|(known, _)| known.eq_ignore_ascii_case(&id))
+                {
+                    found.push((id, name));
                 }
-                found
             }
-        };
-        found.truncate(100);
-        Ok(found
-            .into_iter()
-            .map(|(id, name)| {
-                let sources = match sources_inner(&id) {
-                    Ok(sources) if !sources.is_empty() => {
-                        debug(&format!("{id}: sources from WIA 2.0"));
-                        Ok(sources)
-                    }
-                    other => {
-                        let reason = other.err().map(|e| e.to_string()).unwrap_or_default();
-                        debug(&format!("{id}: sources from WIA 1.0 {reason}"));
-                        wia1::sources(&id)
-                    }
-                };
-                match sources {
-                    Ok(sources) => Device {
-                        id,
-                        name,
-                        sources,
-                        error: None,
-                    },
-                    Err(e) => Device {
-                        id,
-                        name,
-                        sources: vec![],
-                        error: Some(explain(&e)),
-                    },
-                }
-            })
-            .collect())
+            found
+        }
+    };
+    found.truncate(100);
+    let imaging = pnp::imaging_devices();
+    Ok(found
+        .into_iter()
+        .map(|(id, name)| {
+            let facts = pnp::facts(&imaging, &id);
+            debug(&format!(
+                "{id}: container {}, eSCL {}",
+                facts.container.as_deref().unwrap_or("unknown"),
+                facts.escl
+            ));
+            listing::Candidate {
+                id,
+                name,
+                container: facts.container,
+                escl: facts.escl,
+            }
+        })
+        .collect())
+}
+
+/// One device's sources: from WIA 2.0 when it can open the device and
+/// finds a source, otherwise from WIA 1.0. Runs on its own thread, in its
+/// own COM apartment, so a driver that never returns blocks only this
+/// thread; every COM object it creates stays on it.
+fn device_sources(id: &str) -> std::result::Result<Vec<Source>, String> {
+    let _apartment = Apartment::enter().map_err(|e| explain(&e))?;
+    debug_hang(id);
+    let sources = match sources_inner(id) {
+        Ok(sources) if !sources.is_empty() => {
+            debug(&format!("{id}: sources from WIA 2.0"));
+            Ok(sources)
+        }
+        other => {
+            let reason = other.err().map(|e| e.to_string()).unwrap_or_default();
+            debug(&format!("{id}: sources from WIA 1.0 {reason}"));
+            wia1::sources(id)
+        }
+    };
+    sources.map_err(|e| explain(&e))
+}
+
+/// Debug builds only: `PAGESCAN_TEST_HANG=text` makes reading the sources
+/// of every device whose ID contains `text` block forever inside its COM
+/// apartment, to test how `list` handles a hung driver.
+fn debug_hang(id: &str) {
+    if cfg!(debug_assertions)
+        && let Some(text) = std::env::var_os("PAGESCAN_TEST_HANG")
+        && let Some(text) = text.to_str()
+        && !text.is_empty()
+        && id.to_ascii_lowercase().contains(&text.to_ascii_lowercase())
+    {
+        debug(&format!("{id}: simulating a hung driver"));
+        let _manager = manager();
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
+/// Scanners from both the WIA 2.0 and WIA 1.0 managers. Each device's
+/// sources are read on its own thread with its own deadline
+/// (`listing::SOURCE_TIMEOUT`), and the same scanner seen through both the
+/// eSCL and a vendor driver is listed once.
+pub fn devices() -> std::result::Result<Vec<Device>, ScanError> {
+    let found = listing::call_with_timeout(ENUMERATION_TIMEOUT, || {
+        let _apartment = Apartment::enter()?;
+        candidates()
     })
-    .map_err(scan_error)
+    .ok_or_else(|| {
+        ScanError::new("Windows did not return the list of scanners in time. Try again.")
+    })?
+    .map_err(scan_error)?;
+    let listed = listing::read_sources(found, listing::SOURCE_TIMEOUT, device_sources);
+    for entry in listed.iter().filter(|l| !l.answered) {
+        debug(&format!("{}: driver did not respond", entry.device.id));
+    }
+    let (devices, dropped) = listing::remove_duplicates(listed);
+    for (dropped, kept) in dropped {
+        debug(&format!("{dropped}: same scanner as {kept}; not listed"));
+    }
+    Ok(devices)
 }
 
 fn items(parent: &IWiaItem2, result: &mut Vec<IWiaItem2>, depth: usize) -> Result<()> {

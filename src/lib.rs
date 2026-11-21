@@ -223,6 +223,21 @@ pub fn scan(options: &ScanOptions, progress: impl FnMut(Progress)) -> ScanOutcom
     }
 }
 
+/// Number of threads still blocked in a scanner driver after
+/// [`list_scanners`] gave up waiting for them (Windows only; always 0
+/// elsewhere). They share nothing with the caller, but they do not end on
+/// their own, so a program that is about to exit should not wait for them.
+pub fn stuck_driver_threads() -> usize {
+    #[cfg(windows)]
+    {
+        common::listing::running_threads()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
 /// Ask a running [`scan`] to stop. Pages finished so far are kept.
 /// Safe to call from any thread.
 pub fn cancel() {

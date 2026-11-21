@@ -63,7 +63,24 @@ fn main() -> ExitCode {
         _ => (2, failure(&format!("Unknown or missing command.\n{USAGE}"))),
     };
     print_result(&value);
+    if pagescan::stuck_driver_threads() > 0 {
+        exit_now(code);
+    }
     ExitCode::from(code)
+}
+
+/// Exit at once, after the result has been printed and flushed, without
+/// waiting for or cleaning up after a thread that is stuck in a scanner
+/// driver. On Windows, TerminateProcess skips DLL detach notifications,
+/// which could otherwise wait on state the stuck thread holds.
+fn exit_now(code: u8) -> ! {
+    let _ = std::io::stderr().flush();
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        let _ = TerminateProcess(GetCurrentProcess(), u32::from(code));
+    }
+    std::process::exit(i32::from(code))
 }
 
 /// Print the one JSON result line. A closed stdout is ignored, not a panic.
