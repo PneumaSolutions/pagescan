@@ -9,13 +9,20 @@ enum Kind {
     Feeder {
         duplex: bool,
     },
-    /// Film, slides and anything else that is not paper.
+    /// Film, slides, a feeder's back side on its own ("ADF Back", "ADF Rear"),
+    /// and anything else that is not a whole page source. Not listed.
     Other,
 }
 
 fn kind(name: &str) -> Kind {
     let lower = name.to_lowercase();
-    let duplex = ["duplex", "both", "back"].iter().any(|w| lower.contains(w));
+    // fujitsu, canon_dr, epjitsu and kvs list "ADF Front", "ADF Back" and
+    // "ADF Duplex": the back side alone is no use for either choice, and
+    // picking it for two-sided scanning would scan only the backs.
+    if ["back", "rear"].iter().any(|w| lower.contains(w)) && !lower.contains("duplex") {
+        return Kind::Other;
+    }
+    let duplex = ["duplex", "both"].iter().any(|w| lower.contains(w));
     if ["flatbed", "platen", "glass"]
         .iter()
         .any(|w| lower.contains(w))
@@ -178,6 +185,41 @@ mod tests {
             Some("ADF Front")
         );
         assert!(choose(&list, &SourceChoice::Flatbed, true).is_err());
+    }
+
+    #[test]
+    fn fujitsu_style_sources_pick_adf_duplex_never_adf_back() {
+        // The order fujitsu, canon_dr, epjitsu and kvs list them in.
+        let list = names(&["Flatbed", "ADF Front", "ADF Back", "ADF Duplex"]);
+        let listed = sources(&list);
+        let summary: Vec<_> = listed
+            .iter()
+            .map(|s| (s.id.as_str(), s.kind, s.duplex))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("Flatbed", SourceKind::Flatbed, false),
+                ("ADF Front", SourceKind::Feeder, true)
+            ]
+        );
+        let pick = |duplex| {
+            choose(&list, &SourceChoice::Feeder, duplex)
+                .unwrap()
+                .name
+                .unwrap()
+        };
+        assert_eq!(pick(true), "ADF Duplex");
+        assert_eq!(pick(false), "ADF Front");
+        // Without a duplex source the back alone is not offered at all.
+        let list = names(&["ADF Front", "ADF Back"]);
+        assert_eq!(sources(&list).len(), 1);
+        assert!(choose(&list, &SourceChoice::Feeder, true).is_err());
+        assert_eq!(
+            sources(&names(&["ADF Rear"])).len(),
+            0,
+            "a rear-only source is not a page source"
+        );
     }
 
     #[test]
