@@ -505,7 +505,12 @@ fn configure(
 /// (only this user can list or read the pages), deleted when dropped, even
 /// if a later step fails or panics.
 fn temp_folder() -> std::io::Result<tempfile::TempDir> {
-    tempfile::Builder::new().prefix("pagescan-").tempdir()
+    use std::os::unix::fs::PermissionsExt;
+    // tempfile does not restrict directory permissions by default.
+    tempfile::Builder::new()
+        .prefix("pagescan-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
 }
 
 /// Decode a page file the scanner reported. Only regular files directly

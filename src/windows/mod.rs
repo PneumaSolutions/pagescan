@@ -764,6 +764,9 @@ mod tests {
             assert!(matches!(state.pages[0], DynamicImage::ImageLuma8(_)));
             assert_eq!((state.pages[1].width(), state.pages[1].height()), (2, 3));
         }
+        // The early second request above was refused, and its reason kept.
+        let refused = state.lock().unwrap().failure.take().unwrap();
+        assert!(refused.contains("another page"), "{refused}");
         let stream = unsafe { callback.GetNextStream(0, &BSTR::new(), &BSTR::new()) }.unwrap();
         unsafe {
             stream

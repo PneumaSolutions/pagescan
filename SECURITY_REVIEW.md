@@ -84,8 +84,10 @@ scanned documents while a scan ran, or pre-create the name to make scans
 fail. A panic between creating and removing the folder left the pages on
 disk.
 
-Fix: `tempfile::Builder` (random name, mode 0700, removed on drop, so also
-on early return or panic), closed explicitly right after decoding. Test
+Fix: `tempfile::Builder` with a random name and mode 0700 set explicitly
+(tempfile's default directory mode follows the umask, usually 0755; the
+macOS CI test caught this), removed on drop, so also on early return or
+panic, and closed explicitly right after decoding. Test
 (macOS CI): `temp_folder_is_private_and_pages_must_be_inside_it`.
 
 ### 4. Medium: huge `--timeout` panics
