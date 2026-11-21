@@ -17,6 +17,12 @@ src/
     stream.rs      Size-bounded in-memory IStream that WIA 2.0 writes pages into
   macos/           macOS backend (compiled only on macOS)
     mod.rs         ImageCaptureCore: ICDeviceBrowser, ICScannerDevice
+  linux/           Linux backend (compiled only on Linux)
+    ffi.rs         SANE 1.0 C declarations, loaded with libloading at run time
+    mod.rs         Listing, option setup, sane_start/sane_read loop, cancel
+    frame.rs       Checked conversion of raw SANE frames to images
+    sources.rs     Mapping SANE source names to flatbed/feeder/duplex
+    tests.rs       End-to-end tests against SANE's `test` backend
 ```
 
 ## Public API
@@ -106,6 +112,33 @@ part of the protocol.
   timeout call `cancelScan` and wait up to 15 s for completion. Pages are
   decoded (at most 500, within the same page and total limits as Windows),
   normalized to the requested color mode, and the temp folder is deleted.
+
+## Linux backend
+
+- **Loading.** `libsane.so.1` (then `libsane.so`) is opened with
+  `libloading` the first time it is needed and never unloaded, because
+  backends such as sane-airscan start threads that can outlive
+  `sane_exit`. If it cannot be loaded, or lacks a SANE entry point, every
+  call fails with `ErrorKind::SaneMissing` (CLI `"code": "sane_missing"`),
+  which is distinct from an empty scanner list.
+- **Threading.** SANE is not reentrant: each operation holds a global lock
+  from `sane_init` to `sane_exit` and runs on the calling thread. `cancel()`
+  sets a flag and calls `sane_cancel` on the open device (allowed
+  asynchronously by the SANE standard), under a second lock that `close`
+  also takes, so it never touches a closed handle.
+- **Listing.** `sane_get_devices` (network backends included); the list is
+  copied out, then each device is opened to read its "source" option.
+- **Sources.** Free-form SANE source names are classified (flatbed,
+  feeder, two-sided feeder, other) in `sources.rs`. A two-sided value next
+  to a one-sided one marks the feeder `duplex` and is what `duplex` selects.
+- **Scanning.** Set source, mode (Gray/Color by common names), resolution
+  (must be in the backend's list or range, read back after setting, as on
+  Windows), and the scan area to the whole bed. Then `sane_start` /
+  `sane_read` per page until `SANE_STATUS_NO_DOCS` for feeders. Frame
+  parameters are checked before allocating (`frame.rs`): gray 1/8/16-bit
+  and RGB 8/16-bit, unknown height (hand scanners) read to the end, the
+  same page byte and pixel limits as the other backends. Three-pass color
+  is refused.
 
 ## Adding a backend
 

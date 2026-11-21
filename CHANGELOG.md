@@ -23,6 +23,13 @@ First public release.
   as it is decoded, so a program can show or process pages while a feeder is
   still running. Added for Paperback's "announce each page" flow. The CLI is
   unchanged.
+- Linux backend using SANE, loaded at run time with `libloading` (no
+  build-time dependency). Works with any SANE backend, including
+  sane-airscan for network scanners. Tested in CI against SANE's `test`
+  backend.
+- `ScanError::kind` (`ErrorKind`) and a matching `code` field in the CLI's
+  JSON. The first code is `sane_missing`: SANE is not installed, which is
+  reported separately from "no scanners found".
 - Windows backend using WIA 2.0, with automatic fallback to WIA 1.0 for
   devices that WIA 2.0 cannot list or open, such as network scanners using
   Windows' built-in eSCL driver. Retries for "busy" network scanners.

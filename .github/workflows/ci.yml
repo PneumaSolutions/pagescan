@@ -66,6 +66,51 @@ jobs:
           test "$code" = 2
           echo "$out" | grep -q '"ok":false'
 
+  linux:
+    name: Test (Linux, SANE test backend)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - name: Build and test without SANE installed
+        # The "sane_missing" path: SANE is not on the runner yet.
+        run: |
+          cargo build --locked --all-targets
+          set +e
+          out=$(target/debug/pagescan list)
+          code=$?
+          set -e
+          echo "$out"
+          test "$code" = 1
+          echo "$out" | grep -q '"code":"sane_missing"'
+      - name: Install SANE
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsane1 sane-utils
+          # Only SANE's virtual "test" scanner, so no real backend is probed.
+          mkdir -p "$RUNNER_TEMP/sane"
+          echo test > "$RUNNER_TEMP/sane/dll.conf"
+          echo "SANE_CONFIG_DIR=$RUNNER_TEMP/sane" >> "$GITHUB_ENV"
+          echo "PAGESCAN_SANE_TEST=1" >> "$GITHUB_ENV"
+      - name: Test (including the SANE test backend)
+        run: cargo test --locked
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: CLI against the SANE test backend
+        run: |
+          exe=target/debug/pagescan
+          "$exe" list | tee list.json
+          grep -q '"id":"test:0"' list.json
+          "$exe" scan --device test:0 --dpi 75 --gray --source feeder --out "$RUNNER_TEMP/out" | tee scan.json
+          grep -q '"pages":10' scan.json
+          grep -q '"ok":true' scan.json
+
   fmt:
     name: Rustfmt
     runs-on: ubuntu-latest

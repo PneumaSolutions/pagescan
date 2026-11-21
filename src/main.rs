@@ -105,7 +105,7 @@ fn list() -> (u8, Value) {
         Ok(scanners) => (0, json!({ "ok": true, "scanners": scanners })),
         Err(e) => (
             1,
-            json!({ "ok": false, "error": e.message, "hresult": e.hresult }),
+            json!({ "ok": false, "error": e.message, "hresult": e.hresult, "code": e.kind.code() }),
         ),
     }
 }
@@ -247,6 +247,7 @@ fn start_watchdog(timeout: Duration, format: Format, dpi: u32, color: ColorMode)
                     "color": color,
                     "error": "The scanner stopped responding. No pages were saved.",
                     "hresult": null,
+                    "code": null,
                 }));
                 std::process::exit(1);
             }
@@ -328,6 +329,7 @@ fn scan(command: ScanCommand) -> (u8, Value) {
         "color": command.options.color,
         "error": error,
         "hresult": outcome.error.as_ref().and_then(|e| e.hresult),
+        "code": outcome.error.as_ref().and_then(|e| e.kind.code()),
     });
     (if error.is_none() { 0 } else { 1 }, value)
 }

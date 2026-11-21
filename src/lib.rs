@@ -1,4 +1,4 @@
-//! Scan pages from flatbed and document-feeder scanners on Windows and macOS.
+//! Scan pages from flatbed and document-feeder scanners on Windows, macOS and Linux.
 //!
 //! The library has three parts:
 //!
@@ -8,7 +8,9 @@
 //!
 //! Backends: Windows uses WIA 2.0 with a WIA 1.0 fallback (`src/windows`).
 //! macOS uses ImageCaptureCore (`src/macos`); it is not yet tested on scanner
-//! hardware. On macOS, call [`list_scanners`] and [`scan`] from the main
+//! hardware. Linux uses SANE (`src/linux`), loaded at run time, so there is
+//! no build-time dependency on it; when it is not installed, calls fail with
+//! [`ErrorKind::SaneMissing`]. On macOS, call [`list_scanners`] and [`scan`] from the main
 //! thread: they pump the main run loop while waiting for the scanner.
 //! On other platforms they return an error, but the image, PDF and output
 //! helpers (`src/common`) work everywhere.
@@ -19,6 +21,9 @@ mod common;
 #[cfg(target_os = "macos")]
 #[path = "macos/mod.rs"]
 mod ica;
+#[cfg(target_os = "linux")]
+#[path = "linux/mod.rs"]
+mod sane;
 #[cfg(windows)]
 #[path = "windows/mod.rs"]
 mod wia;
@@ -40,7 +45,7 @@ pub const MAXIMUM_PAGES: usize = 500;
 pub const MAXIMUM_SCAN_BYTES: u64 = 4_000_000_000;
 
 /// Print a diagnostic line on stderr when PAGESCAN_DEBUG is set.
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub(crate) fn debug(message: &str) {
     if std::env::var_os("PAGESCAN_DEBUG").is_some() {
         eprintln!("pagescan: {message}");
@@ -48,7 +53,7 @@ pub(crate) fn debug(message: &str) {
 }
 
 /// The deadline for a scan that starts now. A huge timeout cannot overflow.
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub(crate) fn deadline(timeout: Duration) -> std::time::Instant {
     let now = std::time::Instant::now();
     now.checked_add(timeout)
@@ -144,8 +149,37 @@ pub struct ScanOutcome {
 pub struct ScanError {
     pub message: String,
     /// The Windows HRESULT, when the error came from Windows or the driver.
-    /// Always `None` on macOS.
+    /// Always `None` on macOS and Linux.
     pub hresult: Option<u32>,
+    /// What kind of failure this is, for callers that react to some kinds
+    /// differently. Most errors are [`ErrorKind::Other`].
+    pub kind: ErrorKind,
+}
+
+/// Kinds of [`ScanError`] a caller may want to handle on its own. New kinds
+/// may be added; treat unknown ones as [`ErrorKind::Other`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// Any error without a kind of its own; the message says what happened.
+    #[default]
+    Other,
+    /// Linux: the SANE library (`libsane.so.1`) could not be loaded, so no
+    /// scanner can be used at all. This is not the same as "no scanners
+    /// found", which is an empty list. The fix is to install SANE (the
+    /// `libsane1` or `sane-backends` package).
+    SaneMissing,
+}
+
+impl ErrorKind {
+    /// The CLI's `code` for this kind, or `None` for [`ErrorKind::Other`].
+    pub fn code(self) -> Option<&'static str> {
+        match self {
+            Self::Other => None,
+            Self::SaneMissing => Some("sane_missing"),
+        }
+    }
 }
 
 impl ScanError {
@@ -153,7 +187,13 @@ impl ScanError {
         Self {
             message: message.into(),
             hresult: None,
+            kind: ErrorKind::Other,
         }
+    }
+
+    pub fn with_kind(mut self, kind: ErrorKind) -> Self {
+        self.kind = kind;
+        self
     }
 }
 impl fmt::Display for ScanError {
@@ -187,7 +227,11 @@ pub fn list_scanners() -> Result<Vec<Device>, ScanError> {
     {
         ica::devices()
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        sane::devices()
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         Err(unsupported())
     }
@@ -230,7 +274,11 @@ pub fn scan_with_pages(
     {
         ica::scan(options, progress, on_page)
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        sane::scan(options, progress, on_page)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = (progress, on_page);
         ScanOutcome {
@@ -262,11 +310,13 @@ pub fn cancel() {
     wia::cancel();
     #[cfg(target_os = "macos")]
     ica::cancel();
+    #[cfg(target_os = "linux")]
+    sane::cancel();
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn unsupported() -> ScanError {
-    ScanError::new("Scanning requires Windows or macOS.")
+    ScanError::new("Scanning requires Windows, macOS or Linux.")
 }
 
 #[cfg(test)]
@@ -279,6 +329,17 @@ mod tests {
         options.dpi = 10;
         let outcome = scan(&options, |_| {});
         assert!(outcome.error.unwrap().message.contains("between"));
+    }
+
+    #[test]
+    fn error_kind_codes_are_stable() {
+        assert_eq!(ErrorKind::Other.code(), None);
+        assert_eq!(ErrorKind::SaneMissing.code(), Some("sane_missing"));
+        assert_eq!(ScanError::new("x").kind, ErrorKind::Other);
+        assert_eq!(
+            ScanError::new("x").with_kind(ErrorKind::SaneMissing).kind,
+            ErrorKind::SaneMissing
+        );
     }
 
     #[test]

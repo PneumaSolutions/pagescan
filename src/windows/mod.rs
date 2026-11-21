@@ -738,6 +738,7 @@ pub fn scan(
         Ok(()) | Err(_) if failure.is_some() => Some(ScanError {
             message: failure.unwrap_or_default(),
             hresult: result.err().map(|e| e.code().0 as u32),
+            kind: crate::ErrorKind::Other,
         }),
         Ok(()) if incomplete => Some(ScanError::new(
             "The scanner ended the transfer with an incomplete page.",
@@ -755,6 +756,7 @@ fn scan_error(e: Error) -> ScanError {
     ScanError {
         message: explain(&e),
         hresult: Some(e.code().0 as u32),
+        kind: crate::ErrorKind::Other,
     }
 }
 

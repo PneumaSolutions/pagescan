@@ -1,6 +1,6 @@
 # pagescan
 
-Scan pages from flatbed and document-feeder scanners on Windows and macOS,
+Scan pages from flatbed and document-feeder scanners on Windows, macOS and Linux,
 from the command line or as a Rust library.
 
 `pagescan` is a single small executable with no runtime dependencies. Every
@@ -14,6 +14,9 @@ needs to get pages off a scanner.
   work. No .NET, TWAIN or extra drivers beyond the scanner's own.
 - **macOS:** ImageCaptureCore, the framework behind Image Capture and
   Preview. It covers USB, shared and Bonjour (network/AirScan) scanners.
+- **Linux:** SANE, loaded at run time (no build-time dependency). Any SANE
+  backend works, including sane-airscan for driverless network scanners.
+  Without SANE installed, errors carry the code `sane_missing`.
 - **Output:** PNG, JPEG, or a single image PDF. Color or gray, 50 to 1200 DPI.
 
 ## Status
@@ -23,6 +26,7 @@ needs to get pages off a scanner.
 | Windows x64 | Yes | Yes: an HP Color LaserJet Pro MFP 3301 over eSCL (network), through both WIA 2.0 and WIA 1.0. `list`, plus flatbed scans in gray and color PNG and gray PDF at 300 DPI. |
 | Windows arm64 | Configured in CI (not yet run) | No |
 | macOS (Apple silicon and Intel) | Type-checks | **No. The macOS backend has not been run on a Mac or a scanner yet.** |
+| Linux (x64, arm64) | Yes | SANE's virtual `test` scanner only (flatbed and 10-sheet feeder, in CI and on arm64). Not yet on a real scanner. |
 
 Not yet tested anywhere: document feeders, duplex scanning, cancelling a
 scan in progress, and USB scanners. See [QA checklist](#qa-checklist). Bug
@@ -239,6 +243,16 @@ try.
 Builds from CI are ad-hoc signed, not notarized. After checking where the
 file came from, remove the quarantine flag with
 `xattr -d com.apple.quarantine pagescan`, or build from source.
+
+**Linux: "Scanning needs SANE".** Install SANE: `sudo apt install libsane1
+sane-utils sane-airscan` (Debian, Ubuntu), `sudo dnf install sane-backends
+sane-airscan` (Fedora). `scanimage -L` should then list the scanner; if it
+does not, pagescan will not see it either. The error has the code
+`sane_missing` in JSON and `ErrorKind::SaneMissing` in the library.
+
+**Linux: threading.** SANE is not reentrant, so the library runs one SANE
+operation at a time (others wait) on the calling thread. `cancel()` may be
+called from any thread.
 
 **macOS: source IDs.** On macOS, source IDs are always `flatbed` and
 `feeder`.
