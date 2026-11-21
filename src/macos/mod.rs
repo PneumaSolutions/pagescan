@@ -14,7 +14,7 @@
 //! session and delete the folder.
 use crate::{
     ColorMode, Device, MAXIMUM_PAGES, Progress, ScanError, ScanOptions, ScanOutcome, Source,
-    SourceChoice, SourceKind, decode, output,
+    SourceChoice, SourceKind, common::delivery::Delivery, decode, output,
 };
 use image::DynamicImage;
 use objc2::{
@@ -33,7 +33,7 @@ use objc2_image_capture_core::{
     ICScannerTransferMode,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -567,6 +567,7 @@ fn run_scan(
     folder: &Path,
     deadline: Instant,
     progress: &mut impl FnMut(Progress),
+    mut page_ready: impl FnMut(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
     let kind = wanted_unit(&options.source, &available_units(scanner))?;
     let unit = select_unit(delegate, scanner, kind)?;
@@ -599,15 +600,17 @@ fn run_scan(
             last_percent = percent;
             progress(Progress::Percent(percent));
         }
-        let (pages, completed, device_error) = {
+        let (files, completed, device_error) = {
             let events = delegate.events();
             (
-                events.pages.len(),
+                events.pages.clone(),
                 events.completed.clone(),
                 events.device_error.clone(),
             )
         };
-        while reported_pages < pages {
+        let pages = files.len();
+        while reported_pages < pages.min(MAXIMUM_PAGES) {
+            page_ready(&files[reported_pages])?;
             reported_pages += 1;
             progress(Progress::PageDone(reported_pages));
         }
@@ -645,7 +648,11 @@ fn run_scan(
     }
 }
 
-pub fn scan(options: &ScanOptions, mut progress: impl FnMut(Progress)) -> ScanOutcome {
+pub fn scan(
+    options: &ScanOptions,
+    mut progress: impl FnMut(Progress),
+    on_page: impl FnMut(usize, &DynamicImage),
+) -> ScanOutcome {
     let fail = |message: String| ScanOutcome {
         pages: vec![],
         error: Some(ScanError::new(message)),
@@ -675,6 +682,19 @@ pub fn scan(options: &ScanOptions, mut progress: impl FnMut(Progress)) -> ScanOu
         Ok(folder) => folder,
         Err(e) => return fail(format!("Could not create a temporary folder: {e}")),
     };
+    // Each page is decoded as soon as its file arrives, so `on_page` sees it
+    // while a feeder is still running.
+    let mut pages: Vec<DynamicImage> = vec![];
+    let mut delivery = Delivery::new(on_page);
+    let decode_failed = Cell::new(false);
+    let decode_into = |file: &Path, pages: &mut Vec<DynamicImage>| -> Result<(), String> {
+        let page = decode_page(folder.path(), file)
+            .map(|page| output::normalize(page, options.color))
+            .and_then(|page| decode::check_total(pages, &page).map(|()| page))
+            .inspect_err(|_| decode_failed.set(true))?;
+        pages.push(page);
+        Ok(())
+    };
     let result = open_session(&delegate, scanner).and_then(|()| {
         run_scan(
             &delegate,
@@ -683,26 +703,29 @@ pub fn scan(options: &ScanOptions, mut progress: impl FnMut(Progress)) -> ScanOu
             folder.path(),
             deadline,
             &mut progress,
+            |file| {
+                decode_into(file, &mut pages)?;
+                delivery.catch_up(&pages);
+                Ok(())
+            },
         )
     });
     close_session(&delegate, scanner);
     drop(detach);
-    // Decode every page that arrived, in order, even after an error.
+    // Decode any page that arrived after the last check, in order, even after
+    // an error, unless a page already failed to decode.
     let files = delegate.events().pages.clone();
-    let mut pages = vec![];
     let mut error = result.err();
-    for file in files.iter().take(MAXIMUM_PAGES) {
-        let page = decode_page(folder.path(), file)
-            .map(|page| output::normalize(page, options.color))
-            .and_then(|page| decode::check_total(&pages, &page).map(|()| page));
-        match page {
-            Ok(page) => pages.push(page),
-            Err(e) => {
+    if !decode_failed.get() {
+        let decoded = pages.len();
+        for file in files.iter().take(MAXIMUM_PAGES).skip(decoded) {
+            if let Err(e) = decode_into(file, &mut pages) {
                 error.get_or_insert(e);
                 break;
             }
         }
     }
+    delivery.catch_up(&pages);
     // Delete the scanned files now rather than at the end of the function.
     if let Err(e) = folder.close() {
         crate::debug(&format!("could not delete the temporary folder: {e}"));

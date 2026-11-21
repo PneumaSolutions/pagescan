@@ -8,7 +8,9 @@ mod wia1;
 
 use crate::{
     ColorMode, Device, MAXIMUM_PAGE_BYTES, MAXIMUM_PAGES, Progress, ScanError, ScanOptions,
-    ScanOutcome, Source, SourceChoice, SourceKind, common::listing, decode, output, resolution,
+    ScanOutcome, Source, SourceChoice, SourceKind,
+    common::{delivery::Delivery, listing},
+    decode, output, resolution,
 };
 use image::DynamicImage;
 use std::{
@@ -643,7 +645,12 @@ pub(crate) fn configure_image(storage: &IWiaPropertyStorage, options: &ScanOptio
     Ok(())
 }
 
-pub fn scan(options: &ScanOptions, mut progress: impl FnMut(Progress)) -> ScanOutcome {
+pub fn scan(
+    options: &ScanOptions,
+    mut progress: impl FnMut(Progress),
+    on_page: impl FnMut(usize, &DynamicImage),
+) -> ScanOutcome {
+    let mut delivery = Delivery::new(on_page);
     CANCELLED.store(false, Ordering::Release);
     let (sender, receiver) = mpsc::channel();
     let state = Arc::new(Mutex::new(CaptureState {
@@ -686,13 +693,30 @@ pub fn scan(options: &ScanOptions, mut progress: impl FnMut(Progress)) -> ScanOu
             let transfer: IWiaTransfer = item.cast()?;
             unsafe { transfer.Download(0, &callback) }
         });
+        // Pages are copied out under the lock and handed over after it is
+        // released, so a slow `on_page` never blocks the driver's callback.
+        let mut handle = |event: Progress| {
+            progress(event);
+            if let Progress::PageDone(done) = event {
+                let first = delivery.delivered() + 1;
+                let fresh: Vec<DynamicImage> = {
+                    let state = state.lock().unwrap_or_else(|e| e.into_inner());
+                    state
+                        .pages
+                        .get(first - 1..done.min(state.pages.len()))
+                        .map(<[DynamicImage]>::to_vec)
+                        .unwrap_or_default()
+                };
+                delivery.deliver_from(first, &fresh);
+            }
+        };
         while !worker.is_finished() {
             if let Ok(event) = receiver.recv_timeout(std::time::Duration::from_millis(100)) {
-                progress(event);
+                handle(event);
             }
         }
         for event in receiver.try_iter() {
-            progress(event);
+            handle(event);
         }
         worker
             .join()
@@ -708,6 +732,7 @@ pub fn scan(options: &ScanOptions, mut progress: impl FnMut(Progress)) -> ScanOu
             state.failure.take(),
         )
     };
+    delivery.catch_up(&pages);
     let error = match result {
         // Our own reason for stopping (cancel, timeout, limits, bad page).
         Ok(()) | Err(_) if failure.is_some() => Some(ScanError {

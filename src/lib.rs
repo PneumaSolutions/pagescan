@@ -195,6 +195,23 @@ pub fn list_scanners() -> Result<Vec<Device>, ScanError> {
 
 /// Scan pages. `progress` is called on the calling thread while the scan runs.
 pub fn scan(options: &ScanOptions, progress: impl FnMut(Progress)) -> ScanOutcome {
+    scan_with_pages(options, progress, |_, _| {})
+}
+
+/// Scan pages, handing each page to `on_page` as soon as it is decoded,
+/// before the scan finishes. `on_page` gets the page's 1-based position and
+/// the page, already normalized to the requested color mode; it is called on
+/// the calling thread, right after the matching [`Progress::PageDone`]. Use
+/// it to show or process pages while a feeder is still running. The returned
+/// [`ScanOutcome`] still holds every page.
+///
+/// On macOS a page is delivered once ImageCaptureCore has written its file;
+/// a page that fails to decode ends the scan with an error, as in [`scan`].
+pub fn scan_with_pages(
+    options: &ScanOptions,
+    progress: impl FnMut(Progress),
+    on_page: impl FnMut(usize, &DynamicImage),
+) -> ScanOutcome {
     if !(resolution::MINIMUM_DPI..=resolution::MAXIMUM_DPI).contains(&options.dpi) {
         return ScanOutcome {
             pages: vec![],
@@ -207,15 +224,15 @@ pub fn scan(options: &ScanOptions, progress: impl FnMut(Progress)) -> ScanOutcom
     }
     #[cfg(windows)]
     {
-        wia::scan(options, progress)
+        wia::scan(options, progress, on_page)
     }
     #[cfg(target_os = "macos")]
     {
-        ica::scan(options, progress)
+        ica::scan(options, progress, on_page)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let _ = progress;
+        let _ = (progress, on_page);
         ScanOutcome {
             pages: vec![],
             error: Some(unsupported()),

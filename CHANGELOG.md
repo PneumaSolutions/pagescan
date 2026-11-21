@@ -19,6 +19,10 @@ First public release.
   writing `cancel` to stdin.
 - Rust library API: `list_scanners`, `scan`, `cancel`, `stuck_driver_threads`,
   and `output::save`.
+- `scan_with_pages`: like `scan`, but hands each page to a callback as soon
+  as it is decoded, so a program can show or process pages while a feeder is
+  still running. Added for Paperback's "announce each page" flow. The CLI is
+  unchanged.
 - Windows backend using WIA 2.0, with automatic fallback to WIA 1.0 for
   devices that WIA 2.0 cannot list or open, such as network scanners using
   Windows' built-in eSCL driver. Retries for "busy" network scanners.
