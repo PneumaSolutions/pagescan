@@ -1,0 +1,17 @@
+# pagescan decisions
+
+Dated decisions, with who made them. Newest last.
+
+- 2026-11-20 Mike Calvo: open-source the flatbed scanner driver originally written for Accessible Archive, so there's an open-source scanning option (first user: QUILL, by Jeff Bishop / Community Access). Keep it in Rust; QUILL calls it as a CLI.
+- 2026-11-21 Nova: the AA-specific parts (sign-in, upload, Windows service, installer, UI) were left out. The scanning code is kept, and credit for where it came from is in the README.
+- 2026-11-21 Nova: on Windows, WIA 2.0 is used first, with a WIA 1.0 fallback. Network eSCL scanners such as the HP Color LaserJet Pro MFP 3301 only enumerate through WIA 1.0 on some systems.
+- 2026-11-21 Mike: add macOS support (ImageCaptureCore through objc2), and make the package ready to publish. It's renamed from wia-scan to pagescan.
+- 2026-11-21 Mike: MIT license, copyright Pneuma Solutions. The repo stays private (PneumaSolutions/pagescan) for Matt's code review and team QA. Pneuma releases it publicly.
+- 2026-11-21 Mike: official release binaries will be signed with Pneuma's Windows certificate and Apple Developer ID, with Apple notarization, but only after code review and QA. Forks build and sign their own copies. Signing secrets are added by whoever holds them, as protected GitHub environment secrets, and are only used on release tags.
+- 2026-11-21 Nova: security review done (SECURITY_REVIEW.md). Each scan has a 4 GB total memory cap, about 150 color or 450 gray pages at 300 DPI; it can be raised if needed.
+- 2026-11-21 Nova: `list` gives each device 8 s to answer (15 s for enumeration) and merges duplicate entries for one physical scanner. This fixes an intermittent hang caused by HP's vendor WIA driver.
+
+## Open
+
+- The macOS backend has never run on real hardware. That's QA's top item.
+- Before going public: turn on private vulnerability reporting and branch protection on main.
