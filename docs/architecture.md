@@ -23,6 +23,7 @@ src/
     frame.rs       Checked conversion of raw SANE frames to images
     sources.rs     Mapping SANE source names to flatbed/feeder/duplex
     tests.rs       End-to-end tests against SANE's `test` backend
+tests/escl/fake_escl.py  Simulated eSCL network scanner for CI (through sane-airscan)
 ```
 
 ## Public API

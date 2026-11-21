@@ -26,7 +26,7 @@ needs to get pages off a scanner.
 | Windows x64 | Yes | Yes: an HP Color LaserJet Pro MFP 3301 over eSCL (network), through both WIA 2.0 and WIA 1.0. `list`, plus flatbed scans in gray and color PNG and gray PDF at 300 DPI. |
 | Windows arm64 | Configured in CI (not yet run) | No |
 | macOS (Apple silicon and Intel) | Type-checks | **No. The macOS backend has not been run on a Mac or a scanner yet.** |
-| Linux (x64, arm64) | Yes | SANE's virtual `test` scanner only (flatbed and 10-sheet feeder, in CI and on arm64). Not yet on a real scanner. |
+| Linux (x64, arm64) | Yes | SANE's virtual `test` scanner (flatbed, 10-sheet feeder) and a simulated eSCL network scanner through sane-airscan (flatbed, duplex feeder), in CI and on arm64. Not yet on a real scanner. |
 
 Not yet tested anywhere: document feeders, duplex scanning, cancelling a
 scan in progress, and USB scanners. See [QA checklist](#qa-checklist). Bug

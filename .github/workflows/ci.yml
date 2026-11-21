@@ -92,7 +92,7 @@ jobs:
       - name: Install SANE
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libsane1 sane-utils
+          sudo apt-get install -y --no-install-recommends libsane1 sane-utils sane-airscan
           # Only SANE's virtual "test" scanner, so no real backend is probed.
           mkdir -p "$RUNNER_TEMP/sane"
           echo test > "$RUNNER_TEMP/sane/dll.conf"
@@ -110,6 +110,23 @@ jobs:
           "$exe" scan --device test:0 --dpi 75 --gray --source feeder --out "$RUNNER_TEMP/out" | tee scan.json
           grep -q '"pages":10' scan.json
           grep -q '"ok":true' scan.json
+      - name: CLI against a simulated eSCL network scanner (sane-airscan)
+        run: |
+          python3 -I tests/escl/fake_escl.py 18765 3 &
+          sleep 1
+          conf="$RUNNER_TEMP/sane-escl"
+          mkdir -p "$conf"
+          echo airscan > "$conf/dll.conf"
+          printf '[devices]\n"Fake eSCL" = http://127.0.0.1:18765/eSCL, eSCL\n[options]\ndiscovery = disable\n' > "$conf/airscan.conf"
+          export SANE_CONFIG_DIR="$conf"
+          exe=target/debug/pagescan
+          "$exe" list | tee list.json
+          grep -q '"duplex":true' list.json
+          id=$(python3 -c 'import json; print(json.load(open("list.json"))["scanners"][0]["id"])')
+          "$exe" scan --device "$id" --dpi 150 --gray --source feeder --duplex --out "$RUNNER_TEMP/escl" | tee escl.json
+          grep -q '"pages":6' escl.json
+          "$exe" scan --device "$id" --dpi 150 --gray --source flatbed --out "$RUNNER_TEMP/escl-flatbed" | tee flatbed.json
+          grep -q '"pages":1' flatbed.json
 
   fmt:
     name: Rustfmt

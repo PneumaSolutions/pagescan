@@ -357,6 +357,9 @@ Added 2026-11-21. Scope: `ffi.rs`, `mod.rs`, `frame.rs`, `sources.rs`.
   `frame::tests` (hostile parameters, padding, 1/8/16-bit).
 - **Memory across pages.** Each page goes through `decode::check_total`
   and the 500-page limit, as on the other platforms.
+- **Test-only network code.** `tests/escl/fake_escl.py`, a simulated eSCL
+  scanner used by CI, listens on 127.0.0.1 only and is not part of the
+  crate or the binary.
 - **No network access by pagescan itself.** Network backends
   (sane-airscan, vendor backends) talk to scanners on their own, as
   configured by the system.
