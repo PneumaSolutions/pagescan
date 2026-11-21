@@ -32,16 +32,16 @@ pub fn cancel() {
     CANCELLED.store(true, Ordering::Release);
 }
 
-fn error(message: impl AsRef<str>) -> Error {
+pub(crate) fn error(message: impl AsRef<str>) -> Error {
     Error::new(HRESULT(0x80004005u32 as i32), message.as_ref())
 }
-fn io_error(e: impl std::fmt::Display) -> Error {
+pub(crate) fn io_error(e: impl std::fmt::Display) -> Error {
     error(e.to_string())
 }
 
-struct Apartment;
+pub(crate) struct Apartment;
 impl Apartment {
-    fn enter() -> Result<Self> {
+    pub(crate) fn enter() -> Result<Self> {
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
         }
@@ -90,13 +90,13 @@ fn property(storage: &IWiaPropertyStorage, id: u32) -> Result<Property> {
     }
     Ok(value)
 }
-fn number(storage: &IWiaPropertyStorage, id: u32) -> Result<i32> {
+pub(crate) fn number(storage: &IWiaPropertyStorage, id: u32) -> Result<i32> {
     unsafe { PropVariantToInt32(&property(storage, id)?.0) }
 }
-fn guid(storage: &IWiaPropertyStorage, id: u32) -> Result<GUID> {
+pub(crate) fn guid(storage: &IWiaPropertyStorage, id: u32) -> Result<GUID> {
     unsafe { PropVariantToGUID(&property(storage, id)?.0) }
 }
-fn text(storage: &IWiaPropertyStorage, id: u32) -> Result<String> {
+pub(crate) fn text(storage: &IWiaPropertyStorage, id: u32) -> Result<String> {
     let value = property(storage, id)?;
     let text = unsafe { PropVariantToStringAlloc(&value.0)? };
     let result = unsafe { text.to_string() };
@@ -105,7 +105,7 @@ fn text(storage: &IWiaPropertyStorage, id: u32) -> Result<String> {
     }
     result.map_err(io_error)
 }
-fn write_number(storage: &IWiaPropertyStorage, id: u32, value: i32) -> Result<()> {
+pub(crate) fn write_number(storage: &IWiaPropertyStorage, id: u32, value: i32) -> Result<()> {
     let mut variant = Property(PROPVARIANT::default());
     unsafe {
         (*variant.0.Anonymous.Anonymous).vt = VT_I4;
@@ -115,7 +115,12 @@ fn write_number(storage: &IWiaPropertyStorage, id: u32, value: i32) -> Result<()
     Ok(())
 }
 /// Write a number and confirm the driver kept it.
-fn set_number(storage: &IWiaPropertyStorage, id: u32, value: i32, what: &str) -> Result<()> {
+pub(crate) fn set_number(
+    storage: &IWiaPropertyStorage,
+    id: u32,
+    value: i32,
+    what: &str,
+) -> Result<()> {
     write_number(storage, id, value)?;
     if number(storage, id)? != value {
         return Err(error(format!(
@@ -216,50 +221,85 @@ fn set_full_area(storage: &IWiaPropertyStorage, dpi: u32) {
     let _ = write_number(storage, WIA_IPS_YEXTENT, pixels(height));
 }
 
-fn manager() -> Result<IWiaDevMgr2> {
+pub(crate) fn manager() -> Result<IWiaDevMgr2> {
     unsafe { CoCreateInstance(&WiaDevMgr2, None, CLSCTX_LOCAL_SERVER) }
 }
 
+/// True for a WIA device type that is a scanner (StiDeviceTypeScanner = 1).
+/// The type is in the high word; some drivers (Windows' eSCL driver reports
+/// 0xFFFF0001) put it in the low word instead, so accept either.
+pub(crate) fn is_scanner_type(value: i32) -> bool {
+    let value = value as u32;
+    value & 0xffff == 1 || value >> 16 == 1
+}
+
+fn wia2_device_ids() -> Result<Vec<(String, String)>> {
+    let enumerator = unsafe { manager()?.EnumDeviceInfo(WIA_DEVINFO_ENUM_LOCAL as i32)? };
+    let mut found = Vec::new();
+    for _ in 0..100 {
+        let mut storage = None;
+        let mut count = 0;
+        unsafe {
+            enumerator.Next(1, &mut storage, &mut count)?;
+        }
+        if count == 0 {
+            break;
+        }
+        let storage = storage.ok_or_else(|| error("Invalid scanner information."))?;
+        if is_scanner_type(number(&storage, WIA_DIP_DEV_TYPE)?) {
+            found.push((
+                text(&storage, WIA_DIP_DEV_ID)?,
+                text(&storage, WIA_DIP_DEV_NAME)?,
+            ));
+        }
+    }
+    Ok(found)
+}
+
+/// Scanners from both the WIA 2.0 and WIA 1.0 managers. Each device's
+/// sources come from WIA 2.0 when it can open the device, otherwise WIA 1.0.
 pub fn devices() -> std::result::Result<Vec<Device>, ScanError> {
     on_com_thread(|| {
-        let enumerator = unsafe { manager()?.EnumDeviceInfo(WIA_DEVINFO_ENUM_LOCAL as i32)? };
-        let mut found = Vec::new();
-        for _ in 0..100 {
-            let mut storage = None;
-            let mut count = 0;
-            unsafe {
-                enumerator.Next(1, &mut storage, &mut count)?;
+        let wia2 = wia2_device_ids();
+        let wia1 = crate::wia1::device_ids();
+        let mut found = match (wia2, wia1) {
+            (Err(e), Err(_)) => return Err(e),
+            (wia2, wia1) => {
+                let mut found = wia2.unwrap_or_default();
+                for (id, name) in wia1.unwrap_or_default() {
+                    if !found
+                        .iter()
+                        .any(|(known, _)| known.eq_ignore_ascii_case(&id))
+                    {
+                        found.push((id, name));
+                    }
+                }
+                found
             }
-            if count == 0 {
-                break;
-            }
-            let storage = storage.ok_or_else(|| error("Invalid scanner information."))?;
-            // StiDeviceTypeScanner
-            if number(&storage, WIA_DIP_DEV_TYPE)? & 0xffff == 1 {
-                found.push((
-                    text(&storage, WIA_DIP_DEV_ID)?,
-                    text(&storage, WIA_DIP_DEV_NAME)?,
-                ));
-            }
-        }
-        if found.is_empty() {
-            crate::discovery::check_registered_providers().map_err(io_error)?;
-        }
+        };
+        found.truncate(100);
         Ok(found
             .into_iter()
-            .map(|(id, name)| match sources_inner(&id) {
-                Ok(sources) => Device {
-                    id,
-                    name,
-                    sources,
-                    error: None,
-                },
-                Err(e) => Device {
-                    id,
-                    name,
-                    sources: vec![],
-                    error: Some(explain(&e)),
-                },
+            .map(|(id, name)| {
+                let sources = sources_inner(&id)
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(Ok)
+                    .unwrap_or_else(|| crate::wia1::sources(&id));
+                match sources {
+                    Ok(sources) => Device {
+                        id,
+                        name,
+                        sources,
+                        error: None,
+                    },
+                    Err(e) => Device {
+                        id,
+                        name,
+                        sources: vec![],
+                        error: Some(explain(&e)),
+                    },
+                }
             })
             .collect())
     })
@@ -351,12 +391,12 @@ fn sources_inner(device: &str) -> Result<Vec<Source>> {
     Ok(source_items(&root)?.into_iter().map(|(s, _)| s).collect())
 }
 
-struct CaptureState {
-    pages: Vec<DynamicImage>,
+pub(crate) struct CaptureState {
+    pub(crate) pages: Vec<DynamicImage>,
     stream: Option<PageBuffer>,
-    deadline: Instant,
-    color: ColorMode,
-    progress: mpsc::Sender<Progress>,
+    pub(crate) deadline: Instant,
+    pub(crate) color: ColorMode,
+    pub(crate) progress: mpsc::Sender<Progress>,
 }
 
 #[implement(IWiaTransferCallback)]
@@ -364,7 +404,7 @@ struct Callback {
     state: Arc<Mutex<CaptureState>>,
 }
 
-fn decode_bmp(bytes: &[u8]) -> Result<DynamicImage> {
+pub(crate) fn decode_bmp(bytes: &[u8]) -> Result<DynamicImage> {
     let (width, height) =
         image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Bmp)
             .into_dimensions()
@@ -393,7 +433,7 @@ fn finish_page(state: &mut CaptureState) -> Result<()> {
     Ok(())
 }
 
-fn stopped(state: &CaptureState) -> Option<Error> {
+pub(crate) fn stopped(state: &CaptureState) -> Option<Error> {
     if CANCELLED.load(Ordering::Acquire) {
         Some(error("The scan was cancelled."))
     } else if Instant::now() >= state.deadline {
@@ -481,8 +521,13 @@ fn configure(options: &ScanOptions, source: &Source, item: &IWiaItem2) -> Result
         // 0 = scan every page in the feeder.
         set_number(&storage, WIA_IPS_PAGES, 0, "page count")?;
     }
-    set_format(&storage)?;
-    set_color(&storage, options.color);
+    configure_image(&storage, options)
+}
+
+/// Format, color mode, resolution and scan area: the same for WIA 1 and 2.
+pub(crate) fn configure_image(storage: &IWiaPropertyStorage, options: &ScanOptions) -> Result<()> {
+    set_format(storage)?;
+    set_color(storage, options.color);
     let dpi = options.dpi;
     let axes = [WIA_IPS_XRES, WIA_IPS_YRES];
     let unsupported = || {
@@ -491,24 +536,24 @@ fn configure(options: &ScanOptions, source: &Source, item: &IWiaItem2) -> Result
         ))
     };
     for axis in axes {
-        require_dpi_support(&storage, axis, dpi)?;
+        require_dpi_support(storage, axis, dpi)?;
     }
     resolution::configure(
         dpi,
         |axis, value| {
-            if number(&storage, axes[axis])? == value as i32 {
+            if number(storage, axes[axis])? == value as i32 {
                 return Ok(());
             }
-            set_number(&storage, axes[axis], value as i32, "resolution").map_err(|_| unsupported())
+            set_number(storage, axes[axis], value as i32, "resolution").map_err(|_| unsupported())
         },
         |axis| {
-            number(&storage, axes[axis])
+            number(storage, axes[axis])
                 .map(|value| value as u32)
                 .map_err(|_| unsupported())
         },
         unsupported,
     )?;
-    set_full_area(&storage, dpi);
+    set_full_area(storage, dpi);
     Ok(())
 }
 
@@ -536,8 +581,15 @@ pub fn scan(options: &ScanOptions, mut progress: impl FnMut(Progress)) -> ScanOu
         let worker = scope.spawn(|| -> Result<()> {
             let _apartment = Apartment::enter()?;
             let device = BSTR::from(options.device.as_str());
-            let root = unsafe { manager()?.CreateDevice(0, &device)? };
-            let sources = source_items(&root)?;
+            // Use WIA 2.0 when it can open the device and finds a source;
+            // otherwise fall back to WIA 1.0 (for example, eSCL network scanners).
+            let wia2 = unsafe { manager()?.CreateDevice(0, &device) }
+                .and_then(|root| Ok((source_items(&root)?, root)))
+                .ok()
+                .filter(|(sources, _)| !sources.is_empty());
+            let Some((sources, _root)) = wia2 else {
+                return crate::wia1::scan(options, &state);
+            };
             let (source, item) = pick(&sources, &options.source)?;
             configure(options, source, item)?;
             let callback: IWiaTransferCallback = Callback {
@@ -585,10 +637,11 @@ fn scan_error(e: Error) -> ScanError {
     }
 }
 
-fn explain(e: &Error) -> String {
+pub(crate) fn explain(e: &Error) -> String {
     match e.code().0 as u32 {
         0x80210002 => "The scanner reported a paper jam.".into(),
         0x80210003 => "The document feeder is empty.".into(),
+        0x801901F7 => "The scanner is busy. Wait a few seconds and try again.".into(),
         0x80210006 => "The scanner is busy. Close other scanning programs and try again.".into(),
         0x80210005 | 0x8021000a => {
             "The scanner is unavailable. Check its power and connection.".into()

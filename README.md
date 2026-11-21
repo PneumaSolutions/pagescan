@@ -52,7 +52,9 @@ Scan options:
 - `--format png|jpeg|pdf`: default png. PNG and JPEG write one file per page
   (`PREFIX-001.png`, `PREFIX-002.png`, ...). PDF writes one file (`PREFIX.pdf`).
 - `--source auto|flatbed|feeder|ID`: default auto, which uses the flatbed if
-  there is one. A source `id` from `list` also works.
+  there is one. A source `id` from `list` also works. Source IDs are driver
+  item names for most scanners, or just `flatbed` / `feeder` for devices
+  reached through WIA 1.0.
 - `--duplex`: scan both sides (feeder only).
 - `--prefix NAME`: file name prefix, default `scan-YYYYMMDD-HHMMSS` (UTC).
   Existing files are never overwritten.
@@ -114,6 +116,9 @@ from another thread.
 - Scanning only works on Windows. The crate still builds on other platforms,
   where `list_scanners` and `scan` return an error; the image, PDF and output
   helpers work everywhere.
+- Devices are found through both the WIA 2.0 and WIA 1.0 device managers.
+  Some devices, such as network scanners using Windows' built-in eSCL
+  driver, only work through WIA 1.0; the tool falls back to it automatically.
 - Each scan runs in its own thread with its own COM apartment, so the library
   can be called from any thread, including a GUI thread.
 - Pages are transferred from the driver as bitmaps into a size-limited

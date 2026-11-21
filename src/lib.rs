@@ -11,12 +11,13 @@
 use serde::{Deserialize, Serialize};
 use std::{fmt, time::Duration};
 
-pub mod discovery;
 pub mod output;
 pub mod pdf;
 pub mod resolution;
 #[cfg(windows)]
 pub mod wia;
+#[cfg(windows)]
+mod wia1;
 #[cfg(windows)]
 mod wia_stream;
 

@@ -1,0 +1,335 @@
+//! WIA 1.0 fallback (IWiaDevMgr / IWiaItem / IWiaDataTransfer).
+//!
+//! Some devices never appear through the WIA 2.0 manager. Windows' built-in
+//! eSCL driver for network scanners is one: IWiaDevMgr2 does not list it and
+//! cannot open it (WIA_S_NO_DEVICE_AVAILABLE), while the WIA 1.0 manager
+//! lists and scans it normally. Pages come back as BMP files in a temp folder.
+use crate::{
+    Progress, ScanOptions, Source, SourceChoice, SourceKind,
+    wia::{
+        CaptureState, configure_image, decode_bmp, error, guid, number, set_number, stopped, text,
+        write_number,
+    },
+};
+use std::sync::{Arc, Mutex};
+use windows::{
+    Win32::{
+        Devices::ImageAcquisition::*,
+        System::{
+            Com::{STGMEDIUM, TYMED_FILE, *},
+            Ole::ReleaseStgMedium,
+        },
+    },
+    core::{BSTR, Error, HRESULT, Interface, Result, implement},
+};
+
+/// HRESULT_FROM_HTTP(503): the scanner is busy.
+pub(crate) const HTTP_SERVICE_UNAVAILABLE: HRESULT = HRESULT(0x801901F7u32 as i32);
+
+fn manager() -> Result<IWiaDevMgr> {
+    unsafe { CoCreateInstance(&WiaDevMgr, None, CLSCTX_LOCAL_SERVER) }
+}
+
+/// `(id, name)` of local scanners known to WIA 1.0.
+pub(crate) fn device_ids() -> Result<Vec<(String, String)>> {
+    let enumerator = unsafe { manager()?.EnumDeviceInfo(WIA_DEVINFO_ENUM_LOCAL as i32)? };
+    let mut found = Vec::new();
+    for _ in 0..100 {
+        let mut storage = None;
+        let mut count = 0;
+        unsafe {
+            enumerator.Next(1, &mut storage, &mut count)?;
+        }
+        if count == 0 {
+            break;
+        }
+        let storage = storage.ok_or_else(|| error("Invalid scanner information."))?;
+        if crate::wia::is_scanner_type(number(&storage, WIA_DIP_DEV_TYPE)?) {
+            found.push((
+                text(&storage, WIA_DIP_DEV_ID)?,
+                text(&storage, WIA_DIP_DEV_NAME)?,
+            ));
+        }
+    }
+    Ok(found)
+}
+
+/// A source and how to select it.
+struct Wia1Source {
+    source: Source,
+    item: IWiaItem,
+    /// Select flatbed/feeder through the root item's document handling
+    /// property (classic WIA 1.0 drivers) rather than per-item settings.
+    select_on_root: bool,
+}
+
+fn children(parent: &IWiaItem, result: &mut Vec<IWiaItem>, depth: usize) -> Result<()> {
+    if depth > 8 || result.len() >= 200 {
+        return Err(error("Scanner source tree exceeds the supported limit."));
+    }
+    if unsafe { parent.GetItemType()? } & WiaItemTypeFolder as i32 == 0 {
+        return Ok(());
+    }
+    let enumeration = unsafe { parent.EnumChildItems()? };
+    loop {
+        let mut item = None;
+        let mut count = 0;
+        unsafe {
+            enumeration.Next(1, &mut item, &mut count)?;
+        }
+        if count == 0 {
+            break;
+        }
+        let item = item.ok_or_else(|| error("Invalid scanner source."))?;
+        result.push(item.clone());
+        children(&item, result, depth + 1)?;
+    }
+    Ok(())
+}
+
+fn root_duplex(root: &IWiaPropertyStorage) -> bool {
+    number(root, WIA_DPS_DOCUMENT_HANDLING_CAPABILITIES).is_ok_and(|n| n & DUP as i32 != 0)
+}
+
+fn sources_of(root: &IWiaItem) -> Result<Vec<Wia1Source>> {
+    let root_storage: IWiaPropertyStorage = root.cast()?;
+    let mut items = vec![];
+    children(root, &mut items, 0)?;
+    // WIA 2.0 drivers seen through WIA 1.0 usually keep their flatbed and
+    // feeder items, each with a category.
+    let mut result = vec![];
+    for item in &items {
+        let storage: IWiaPropertyStorage = item.cast()?;
+        let Ok(category) = guid(&storage, WIA_IPA_ITEM_CATEGORY) else {
+            continue;
+        };
+        let kind = if category == WIA_CATEGORY_FLATBED {
+            SourceKind::Flatbed
+        } else if category == WIA_CATEGORY_FEEDER {
+            SourceKind::Feeder
+        } else {
+            continue;
+        };
+        result.push(Wia1Source {
+            source: Source {
+                id: text(&storage, WIA_IPA_FULL_ITEM_NAME)?,
+                kind,
+                duplex: kind == SourceKind::Feeder && root_duplex(&root_storage),
+            },
+            item: item.clone(),
+            select_on_root: false,
+        });
+    }
+    if !result.is_empty() {
+        return Ok(result);
+    }
+    // Classic WIA 1.0: one image item, source chosen on the root.
+    let Some(item) = items
+        .into_iter()
+        .find(|item| unsafe { item.GetItemType() }.is_ok_and(|t| t & WiaItemTypeImage as i32 != 0))
+    else {
+        return Ok(vec![]);
+    };
+    let capabilities = number(&root_storage, WIA_DPS_DOCUMENT_HANDLING_CAPABILITIES).ok();
+    let has = |flag: u32| capabilities.is_none_or(|c| c & flag as i32 != 0);
+    for (flag, kind, id) in [
+        (FLAT, SourceKind::Flatbed, "flatbed"),
+        (FEED, SourceKind::Feeder, "feeder"),
+    ] {
+        // Without the capability property, assume a plain flatbed.
+        if has(flag) && (kind == SourceKind::Flatbed || capabilities.is_some()) {
+            result.push(Wia1Source {
+                source: Source {
+                    id: id.into(),
+                    kind,
+                    duplex: kind == SourceKind::Feeder && root_duplex(&root_storage),
+                },
+                item: item.clone(),
+                select_on_root: true,
+            });
+        }
+    }
+    Ok(result)
+}
+
+fn open(device: &str) -> Result<IWiaItem> {
+    unsafe { manager()?.CreateDevice(&BSTR::from(device)) }
+}
+
+pub(crate) fn sources(device: &str) -> Result<Vec<Source>> {
+    Ok(sources_of(&open(device)?)?
+        .into_iter()
+        .map(|s| s.source)
+        .collect())
+}
+
+#[implement(IWiaDataCallback)]
+struct Callback {
+    state: Arc<Mutex<CaptureState>>,
+}
+
+impl IWiaDataCallback_Impl for Callback_Impl {
+    fn BandedDataCallback(
+        &self,
+        message: i32,
+        _status: i32,
+        percent: i32,
+        _offset: i32,
+        _length: i32,
+        _reserved: i32,
+        _res_length: i32,
+        _buffer: *mut u8,
+    ) -> Result<()> {
+        let state = self.state.lock().map_err(|e| error(e.to_string()))?;
+        if stopped(&state).is_some() {
+            // S_FALSE asks WIA to stop the transfer.
+            return Err(Error::from_hresult(HRESULT(1)));
+        }
+        if message as u32 == IT_MSG_STATUS {
+            let _ = state
+                .progress
+                .send(Progress::Percent(percent.clamp(0, 100)));
+        }
+        Ok(())
+    }
+}
+
+/// Transfer one page to a temp BMP file and read it back.
+fn transfer_page(transfer: &IWiaDataTransfer, callback: &IWiaDataCallback) -> Result<Vec<u8>> {
+    let mut medium = STGMEDIUM {
+        tymed: TYMED_FILE.0 as u32,
+        ..Default::default()
+    };
+    let result = unsafe { transfer.idtGetData(&mut medium, callback) };
+    let file = unsafe { medium.u.lpszFileName };
+    let bytes = if result.is_ok() && !file.is_null() {
+        unsafe { file.to_string() }
+            .map_err(|e| error(e.to_string()))
+            .and_then(|path| {
+                let size = std::fs::metadata(&path)
+                    .map_err(|e| error(e.to_string()))?
+                    .len();
+                if size > crate::MAXIMUM_PAGE_BYTES {
+                    return Err(error("Scanned page exceeded the size limit."));
+                }
+                std::fs::read(&path).map_err(|e| error(e.to_string()))
+            })
+    } else {
+        Err(error("The scanner returned no image."))
+    };
+    // Deletes the temp file and frees its name.
+    unsafe { ReleaseStgMedium(&mut medium) };
+    result?;
+    bytes
+}
+
+pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> Result<()> {
+    let root = open(&options.device)?;
+    let root_storage: IWiaPropertyStorage = root.cast()?;
+    let sources = sources_of(&root)?;
+    let chosen = match &options.source {
+        SourceChoice::Auto => sources
+            .iter()
+            .find(|s| s.source.kind == SourceKind::Flatbed)
+            .or_else(|| sources.first()),
+        SourceChoice::Flatbed => sources
+            .iter()
+            .find(|s| s.source.kind == SourceKind::Flatbed),
+        SourceChoice::Feeder => sources.iter().find(|s| s.source.kind == SourceKind::Feeder),
+        SourceChoice::Id(id) => sources.iter().find(|s| &s.source.id == id),
+    }
+    .ok_or_else(|| error("The scanner does not have the requested source."))?;
+    if options.duplex && !chosen.source.duplex {
+        return Err(error(
+            "The selected source does not support two-sided scanning.",
+        ));
+    }
+    let feeder = chosen.source.kind == SourceKind::Feeder;
+    let storage: IWiaPropertyStorage = chosen.item.cast()?;
+    let select = if feeder {
+        FEEDER | if options.duplex { DUPLEX } else { 0 }
+    } else {
+        FLATBED
+    };
+    if chosen.select_on_root {
+        if feeder {
+            set_number(
+                &root_storage,
+                WIA_DPS_DOCUMENT_HANDLING_SELECT,
+                select as i32,
+                "source",
+            )?;
+        } else {
+            // Flatbed-only drivers may not have this property at all.
+            let _ = write_number(
+                &root_storage,
+                WIA_DPS_DOCUMENT_HANDLING_SELECT,
+                select as i32,
+            );
+        }
+    } else if feeder {
+        let sides = if options.duplex { DUPLEX } else { FRONT_ONLY };
+        set_number(
+            &storage,
+            WIA_IPS_DOCUMENT_HANDLING_SELECT,
+            sides as i32,
+            "sides",
+        )?;
+    }
+    if feeder {
+        // 0 = every page in the feeder; one transfer per page below.
+        let _ = write_number(&root_storage, WIA_DPS_PAGES, 0);
+    }
+    write_number(&storage, WIA_IPA_TYMED, TYMED_FILE.0)?;
+    configure_image(&storage, options)?;
+    let transfer: IWiaDataTransfer = chosen.item.cast()?;
+    let callback: IWiaDataCallback = Callback {
+        state: state.clone(),
+    }
+    .into();
+    loop {
+        if state.lock().map_err(|e| error(e.to_string()))?.pages.len() >= crate::MAXIMUM_PAGES {
+            return Err(error(format!(
+                "The scan reached {} pages.",
+                crate::MAXIMUM_PAGES
+            )));
+        }
+        let mut attempt = 0;
+        let result = loop {
+            let result = transfer_page(&transfer, &callback);
+            // Network scanners answer HTTP 503 for a few seconds after a scan.
+            match &result {
+                Err(e) if e.code() == HTTP_SERVICE_UNAVAILABLE && attempt < 5 => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    if stopped(&*state.lock().map_err(|e| error(e.to_string()))?).is_some() {
+                        break result;
+                    }
+                }
+                _ => break result,
+            }
+        };
+        let bytes = match result {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let state = state.lock().map_err(|e| error(e.to_string()))?;
+                if let Some(stop) = stopped(&state) {
+                    return Err(stop);
+                }
+                // A feeder that runs out after some pages is done.
+                if feeder && e.code() == WIA_ERROR_PAPER_EMPTY && !state.pages.is_empty() {
+                    return Ok(());
+                }
+                return Err(e);
+            }
+        };
+        let page = decode_bmp(&bytes)?;
+        let mut state = state.lock().map_err(|e| error(e.to_string()))?;
+        let page = crate::output::normalize(page, state.color);
+        state.pages.push(page);
+        let _ = state.progress.send(Progress::PageDone(state.pages.len()));
+        if !feeder {
+            return Ok(());
+        }
+    }
+}
