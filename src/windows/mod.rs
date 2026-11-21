@@ -9,7 +9,10 @@ mod wia1;
 use crate::{
     ColorMode, Device, MAXIMUM_PAGE_BYTES, MAXIMUM_PAGES, Progress, ScanError, ScanOptions,
     ScanOutcome, Source, SourceChoice, SourceKind,
-    common::{delivery::Delivery, listing},
+    common::{
+        delivery::{OnPage, Pages},
+        listing,
+    },
     decode, output, resolution,
 };
 use image::DynamicImage;
@@ -456,7 +459,11 @@ fn sources_inner(device: &str) -> Result<Vec<Source>> {
 }
 
 pub(crate) struct CaptureState {
+    /// Pages captured and not yet handed to a streaming caller.
     pub(crate) pages: Vec<DynamicImage>,
+    /// Pages already handed to a streaming caller, which count toward the
+    /// page limit and numbering but not toward the memory limit.
+    pub(crate) taken: usize,
     stream: Option<PageBuffer>,
     /// Why a WIA 2.0 callback stopped the transfer. The callbacks run on a
     /// COM thread, so the message in the returned error does not reach the
@@ -465,6 +472,13 @@ pub(crate) struct CaptureState {
     pub(crate) deadline: Instant,
     pub(crate) color: ColorMode,
     pub(crate) progress: mpsc::Sender<Progress>,
+}
+
+impl CaptureState {
+    /// Pages captured so far, held or handed over.
+    pub(crate) fn total(&self) -> usize {
+        self.taken + self.pages.len()
+    }
 }
 
 #[implement(IWiaTransferCallback)]
@@ -483,7 +497,7 @@ pub(crate) fn add_page(state: &mut CaptureState, page: DynamicImage) -> Result<(
     let page = output::normalize(page, state.color);
     decode::check_total(&state.pages, &page).map_err(error)?;
     state.pages.push(page);
-    let _ = state.progress.send(Progress::PageDone(state.pages.len()));
+    let _ = state.progress.send(Progress::PageDone(state.total()));
     Ok(())
 }
 
@@ -553,7 +567,7 @@ impl IWiaTransferCallback_Impl for Callback_Impl {
             Some(error(
                 "The driver requested another page before completing the current page.",
             ))
-        } else if state.pages.len() >= MAXIMUM_PAGES {
+        } else if state.total() >= MAXIMUM_PAGES {
             Some(error(format!("The scan reached {MAXIMUM_PAGES} pages.")))
         } else {
             None
@@ -648,13 +662,14 @@ pub(crate) fn configure_image(storage: &IWiaPropertyStorage, options: &ScanOptio
 pub fn scan(
     options: &ScanOptions,
     mut progress: impl FnMut(Progress),
-    on_page: impl FnMut(usize, &DynamicImage),
+    on_page: Option<OnPage<'_>>,
 ) -> ScanOutcome {
-    let mut delivery = Delivery::new(on_page);
+    let mut delivery = Pages::new(on_page);
     CANCELLED.store(false, Ordering::Release);
     let (sender, receiver) = mpsc::channel();
     let state = Arc::new(Mutex::new(CaptureState {
         pages: vec![],
+        taken: 0,
         stream: None,
         failure: None,
         deadline: crate::deadline(options.timeout),
@@ -693,21 +708,20 @@ pub fn scan(
             let transfer: IWiaTransfer = item.cast()?;
             unsafe { transfer.Download(0, &callback) }
         });
-        // Pages are copied out under the lock and handed over after it is
-        // released, so a slow `on_page` never blocks the driver's callback.
+        // When streaming, pages are moved out under the lock and handed over
+        // after it is released, so a slow `on_page` never blocks the driver's
+        // callback and the state holds only pages not yet handed over.
         let mut handle = |event: Progress| {
             progress(event);
-            if let Progress::PageDone(done) = event {
-                let first = delivery.delivered() + 1;
-                let fresh: Vec<DynamicImage> = {
-                    let state = state.lock().unwrap_or_else(|e| e.into_inner());
-                    state
-                        .pages
-                        .get(first - 1..done.min(state.pages.len()))
-                        .map(<[DynamicImage]>::to_vec)
-                        .unwrap_or_default()
+            if matches!(event, Progress::PageDone(_)) && delivery.is_streaming() {
+                let (first, fresh) = {
+                    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+                    let first = state.taken + 1;
+                    let fresh = std::mem::take(&mut state.pages);
+                    state.taken += fresh.len();
+                    (first, fresh)
                 };
-                delivery.deliver_from(first, &fresh);
+                delivery.hand_over(first, fresh);
             }
         };
         while !worker.is_finished() {
@@ -724,15 +738,18 @@ pub fn scan(
     });
     // The driver may still hold the callback, so take the pages out of the
     // shared state instead of unwrapping it.
-    let (pages, incomplete, failure) = {
+    let (remaining, first, incomplete, failure) = {
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        let first = state.taken + 1;
         (
             std::mem::take(&mut state.pages),
+            first,
             state.stream.is_some(),
             state.failure.take(),
         )
     };
-    delivery.catch_up(&pages);
+    delivery.hand_over(first, remaining);
+    let captured = delivery.count() > 0;
     let error = match result {
         // Our own reason for stopping (cancel, timeout, limits, bad page).
         Ok(()) | Err(_) if failure.is_some() => Some(ScanError {
@@ -743,13 +760,18 @@ pub fn scan(
         Ok(()) if incomplete => Some(ScanError::new(
             "The scanner ended the transfer with an incomplete page.",
         )),
-        Ok(()) if pages.is_empty() => Some(ScanError::new("The scanner returned no pages.")),
+        Ok(()) if !captured => Some(ScanError::new("The scanner returned no pages.")),
         Ok(()) => None,
         // A feeder that runs out of paper after some pages has finished normally.
-        Err(e) if e.code() == WIA_ERROR_PAPER_EMPTY && !pages.is_empty() => None,
+        Err(e) if e.code() == WIA_ERROR_PAPER_EMPTY && captured => None,
         Err(e) => Some(scan_error(e)),
     };
-    ScanOutcome { pages, error }
+    let delivered = delivery.delivered();
+    ScanOutcome {
+        pages: delivery.into_kept(),
+        delivered,
+        error,
+    }
 }
 
 fn scan_error(e: Error) -> ScanError {
@@ -787,10 +809,29 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn pages_handed_over_count_for_numbering_but_not_for_memory() {
+        let (sender, receiver) = mpsc::channel();
+        let mut state = CaptureState {
+            pages: vec![],
+            taken: 3,
+            stream: None,
+            failure: None,
+            deadline: Instant::now() + Duration::from_secs(5),
+            color: ColorMode::Gray,
+            progress: sender,
+        };
+        add_page(&mut state, DynamicImage::new_luma8(2, 2)).unwrap();
+        assert_eq!(state.total(), 4);
+        assert_eq!(state.pages.len(), 1);
+        assert!(matches!(receiver.try_recv(), Ok(Progress::PageDone(4))));
+    }
+
+    #[test]
     fn callback_collects_ordered_pages_and_rejects_partial_page() {
         let (sender, receiver) = mpsc::channel();
         let state = Arc::new(Mutex::new(CaptureState {
             pages: vec![],
+            taken: 0,
             stream: None,
             failure: None,
             deadline: Instant::now() + Duration::from_secs(5),

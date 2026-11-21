@@ -14,7 +14,9 @@
 //! session and delete the folder.
 use crate::{
     ColorMode, Device, MAXIMUM_PAGES, Progress, ScanError, ScanOptions, ScanOutcome, Source,
-    SourceChoice, SourceKind, common::delivery::Delivery, decode, output,
+    SourceChoice, SourceKind,
+    common::delivery::{OnPage, Pages},
+    decode, output,
 };
 use image::DynamicImage;
 use objc2::{
@@ -567,7 +569,7 @@ fn run_scan(
     folder: &Path,
     deadline: Instant,
     progress: &mut impl FnMut(Progress),
-    mut page_ready: impl FnMut(&Path) -> Result<(), String>,
+    mut page_ready: impl FnMut(&Path, &mut dyn FnMut(usize)) -> Result<(), String>,
 ) -> Result<(), String> {
     let kind = wanted_unit(&options.source, &available_units(scanner))?;
     let unit = select_unit(delegate, scanner, kind)?;
@@ -610,9 +612,10 @@ fn run_scan(
         };
         let pages = files.len();
         while reported_pages < pages.min(MAXIMUM_PAGES) {
-            page_ready(&files[reported_pages])?;
+            page_ready(&files[reported_pages], &mut |n| {
+                progress(Progress::PageDone(n))
+            })?;
             reported_pages += 1;
-            progress(Progress::PageDone(reported_pages));
         }
         if let Some(completed) = completed {
             return match (stop, completed) {
@@ -651,10 +654,11 @@ fn run_scan(
 pub fn scan(
     options: &ScanOptions,
     mut progress: impl FnMut(Progress),
-    on_page: impl FnMut(usize, &DynamicImage),
+    on_page: Option<OnPage<'_>>,
 ) -> ScanOutcome {
     let fail = |message: String| ScanOutcome {
         pages: vec![],
+        delivered: 0,
         error: Some(ScanError::new(message)),
     };
     let mtm = match main_thread() {
@@ -684,17 +688,15 @@ pub fn scan(
     };
     // Each page is decoded as soon as its file arrives, so `on_page` sees it
     // while a feeder is still running.
-    let mut pages: Vec<DynamicImage> = vec![];
-    let mut delivery = Delivery::new(on_page);
+    let mut pages = Pages::new(on_page);
     let decode_failed = Cell::new(false);
-    let decode_into = |file: &Path, pages: &mut Vec<DynamicImage>| -> Result<(), String> {
-        let page = decode_page(folder.path(), file)
-            .map(|page| output::normalize(page, options.color))
-            .and_then(|page| decode::check_total(pages, &page).map(|()| page))
-            .inspect_err(|_| decode_failed.set(true))?;
-        pages.push(page);
-        Ok(())
-    };
+    let decode_into =
+        |file: &Path, pages: &mut Pages<'_>, done: &mut dyn FnMut(usize)| -> Result<(), String> {
+            decode_page(folder.path(), file)
+                .map(|page| output::normalize(page, options.color))
+                .and_then(|page| pages.accept(page, done))
+                .inspect_err(|_| decode_failed.set(true))
+        };
     let result = open_session(&delegate, scanner).and_then(|()| {
         run_scan(
             &delegate,
@@ -703,11 +705,7 @@ pub fn scan(
             folder.path(),
             deadline,
             &mut progress,
-            |file| {
-                decode_into(file, &mut pages)?;
-                delivery.catch_up(&pages);
-                Ok(())
-            },
+            |file, done| decode_into(file, &mut pages, done),
         )
     });
     close_session(&delegate, scanner);
@@ -717,24 +715,26 @@ pub fn scan(
     let files = delegate.events().pages.clone();
     let mut error = result.err();
     if !decode_failed.get() {
-        let decoded = pages.len();
+        let decoded = pages.count();
         for file in files.iter().take(MAXIMUM_PAGES).skip(decoded) {
-            if let Err(e) = decode_into(file, &mut pages) {
+            if let Err(e) = decode_into(file, &mut pages, &mut |n| progress(Progress::PageDone(n)))
+            {
                 error.get_or_insert(e);
                 break;
             }
         }
     }
-    delivery.catch_up(&pages);
     // Delete the scanned files now rather than at the end of the function.
     if let Err(e) = folder.close() {
         crate::debug(&format!("could not delete the temporary folder: {e}"));
     }
-    if error.is_none() && pages.is_empty() {
+    if error.is_none() && pages.count() == 0 {
         error = Some("The scanner returned no pages.".into());
     }
+    let delivered = pages.delivered();
     ScanOutcome {
-        pages,
+        pages: pages.into_kept(),
+        delivered,
         error: error.map(ScanError::new),
     }
 }

@@ -37,12 +37,7 @@ fn flatbed_gives_one_full_bed_page_at_the_requested_dpi() {
     if !enabled() {
         return;
     }
-    let mut delivered = vec![];
-    let outcome = scan(
-        &options(SourceChoice::Flatbed),
-        |_| {},
-        |n, page| delivered.push((n, page.width())),
-    );
+    let outcome = crate::scan(&options(SourceChoice::Flatbed), |_| {});
     assert!(outcome.error.is_none(), "{:?}", outcome.error);
     assert_eq!(outcome.pages.len(), 1);
     let page = &outcome.pages[0];
@@ -53,7 +48,6 @@ fn flatbed_gives_one_full_bed_page_at_the_requested_dpi() {
         "width {}",
         page.width()
     );
-    assert_eq!(delivered, [(1, page.width())]);
 }
 
 #[test]
@@ -63,17 +57,22 @@ fn feeder_delivers_every_sheet_in_order_then_stops_when_empty() {
     }
     let mut delivered = vec![];
     let mut done = vec![];
-    let outcome = scan(
+    let outcome = crate::scan_with_pages(
         &options(SourceChoice::Feeder),
         |event| {
             if let Progress::PageDone(n) = event {
                 done.push(n);
             }
         },
-        |n, _| delivered.push(n),
+        |n, page| {
+            assert!(matches!(page, DynamicImage::ImageLuma8(_)));
+            delivered.push(n);
+        },
     );
     assert!(outcome.error.is_none(), "{:?}", outcome.error);
-    assert_eq!(outcome.pages.len(), 10);
+    // Streamed: handed over, not kept.
+    assert!(outcome.pages.is_empty());
+    assert_eq!(outcome.delivered, 10);
     assert_eq!(delivered, (1..=10).collect::<Vec<_>>());
     assert_eq!(done, delivered);
 }
@@ -85,7 +84,7 @@ fn color_pages_come_back_as_rgb() {
     }
     let mut options = options(SourceChoice::Auto);
     options.color = ColorMode::Color;
-    let outcome = scan(&options, |_| {}, |_, _| {});
+    let outcome = crate::scan(&options, |_| {});
     assert!(outcome.error.is_none(), "{:?}", outcome.error);
     assert!(matches!(outcome.pages[0], DynamicImage::ImageRgb8(_)));
 }
@@ -95,7 +94,7 @@ fn cancel_keeps_the_pages_already_scanned() {
     if !enabled() {
         return;
     }
-    let outcome = scan(
+    let outcome = crate::scan_with_pages(
         &options(SourceChoice::Feeder),
         |_| {},
         |n, _| {
@@ -104,8 +103,8 @@ fn cancel_keeps_the_pages_already_scanned() {
             }
         },
     );
+    assert_eq!(outcome.page_count(), 2);
     assert!(outcome.error.unwrap().message.contains("cancelled"));
-    assert_eq!(outcome.pages.len(), 2);
 }
 
 #[test]
@@ -115,7 +114,7 @@ fn an_unknown_device_is_an_error_not_a_hang() {
     }
     let mut options = options(SourceChoice::Auto);
     options.device = "test:99".into();
-    let outcome = scan(&options, |_| {}, |_, _| {});
+    let outcome = crate::scan(&options, |_| {});
     assert!(outcome.pages.is_empty());
     assert!(outcome.error.is_some());
 }
@@ -127,6 +126,6 @@ fn duplex_on_a_one_sided_feeder_is_refused() {
     }
     let mut options = options(SourceChoice::Feeder);
     options.duplex = true;
-    let outcome = scan(&options, |_| {}, |_, _| {});
+    let outcome = crate::scan(&options, |_| {});
     assert!(outcome.error.unwrap().message.contains("both sides"));
 }

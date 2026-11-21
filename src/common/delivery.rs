@@ -1,48 +1,87 @@
-//! Hands each scanned page to a [`crate::scan_with_pages`] callback once, in order.
+//! Where a scan's pages go. A plain [`crate::scan`] keeps them all for its
+//! [`crate::ScanOutcome`]; [`crate::scan_with_pages`] streams them, handing
+//! each page to the caller as soon as it is decoded and keeping nothing, so a
+//! long feeder run holds one page at a time. The memory cap
+//! ([`crate::MAXIMUM_SCAN_BYTES`]) counts only pages still held.
+use crate::decode;
 use image::DynamicImage;
 
-pub(crate) struct Delivery<F> {
-    delivered: usize,
-    on_page: F,
+pub(crate) type OnPage<'a> = &'a mut dyn FnMut(usize, DynamicImage);
+
+pub(crate) struct Pages<'a> {
+    kept: Vec<DynamicImage>,
+    count: usize,
+    on_page: Option<OnPage<'a>>,
+    // Windows checks the cap in its driver callback instead (`add_page`).
+    #[cfg_attr(windows, allow(dead_code))]
+    limit: u64,
 }
 
-impl<F: FnMut(usize, &DynamicImage)> Delivery<F> {
-    pub(crate) fn new(on_page: F) -> Self {
+impl<'a> Pages<'a> {
+    pub(crate) fn new(on_page: Option<OnPage<'a>>) -> Self {
         Self {
-            delivered: 0,
+            kept: vec![],
+            count: 0,
             on_page,
+            limit: crate::MAXIMUM_SCAN_BYTES,
         }
     }
 
-    /// Number of pages handed over so far.
+    #[cfg(test)]
+    fn with_limit(mut self, limit: u64) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    /// Pages accepted so far, streamed or kept.
+    pub(crate) fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Pages handed to the caller rather than kept.
     pub(crate) fn delivered(&self) -> usize {
-        self.delivered
+        self.count - self.kept.len()
     }
 
-    /// Hand over every page of `pages` (all of the scan's pages so far, in
-    /// order) that has not been handed over yet.
-    pub(crate) fn catch_up(&mut self, pages: &[DynamicImage]) {
-        while let Some(page) = pages.get(self.delivered) {
-            self.delivered += 1;
-            (self.on_page)(self.delivered, page);
+    /// Take a decoded, normalized page: stream it, or keep it if the held
+    /// pages stay under the memory cap. `done` gets the page's number first,
+    /// so [`crate::Progress::PageDone`] comes before the page itself.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) fn accept(
+        &mut self,
+        page: DynamicImage,
+        done: impl FnOnce(usize),
+    ) -> Result<(), String> {
+        decode::check_total_within(&self.kept, &page, self.limit)?;
+        self.count += 1;
+        done(self.count);
+        match self.on_page.as_mut() {
+            Some(on_page) => on_page(self.count, page),
+            None => self.kept.push(page),
+        }
+        Ok(())
+    }
+
+    /// Hand over pages another thread already accepted and counted (the
+    /// Windows driver callback), numbered from `first`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn hand_over(&mut self, first: usize, pages: Vec<DynamicImage>) {
+        for (offset, page) in pages.into_iter().enumerate() {
+            self.count = self.count.max(first + offset);
+            match self.on_page.as_mut() {
+                Some(on_page) => on_page(first + offset, page),
+                None => self.kept.push(page),
+            }
         }
     }
 
-    /// Hand over pages that start at 1-based position `first`. Pages already
-    /// handed over are skipped; a gap (a page that was never seen) stops the
-    /// delivery so positions are never skipped.
-    pub(crate) fn deliver_from(&mut self, first: usize, pages: &[DynamicImage]) {
-        for (offset, page) in pages.iter().enumerate() {
-            let number = first + offset;
-            if number <= self.delivered {
-                continue;
-            }
-            if number != self.delivered + 1 {
-                return;
-            }
-            self.delivered = number;
-            (self.on_page)(number, page);
-        }
+    #[cfg(windows)]
+    pub(crate) fn is_streaming(&self) -> bool {
+        self.on_page.is_some()
+    }
+
+    pub(crate) fn into_kept(self) -> Vec<DynamicImage> {
+        self.kept
     }
 }
 
@@ -50,33 +89,45 @@ impl<F: FnMut(usize, &DynamicImage)> Delivery<F> {
 mod tests {
     use super::*;
 
-    fn pages(count: u32) -> Vec<DynamicImage> {
-        (1..=count).map(|w| DynamicImage::new_luma8(w, 1)).collect()
+    fn page(width: u32) -> DynamicImage {
+        DynamicImage::new_luma8(width, 1)
     }
 
     #[test]
-    fn each_page_is_delivered_once_in_order() {
-        let mut seen = vec![];
-        let mut delivery = Delivery::new(|n, page: &DynamicImage| seen.push((n, page.width())));
-        let all = pages(3);
-        delivery.catch_up(&all[..1]);
-        delivery.catch_up(&all[..1]);
-        delivery.catch_up(&all);
-        assert_eq!(delivery.delivered(), 3);
-        assert_eq!(seen, vec![(1, 1), (2, 2), (3, 3)]);
+    fn a_plain_scan_keeps_every_page() {
+        let mut pages = Pages::new(None);
+        pages.accept(page(1), |_| {}).unwrap();
+        pages.accept(page(2), |_| {}).unwrap();
+        assert_eq!((pages.count(), pages.delivered()), (2, 0));
+        assert_eq!(pages.into_kept().len(), 2);
     }
 
     #[test]
-    fn deliver_from_skips_repeats_and_never_skips_a_position() {
+    fn a_streaming_scan_hands_pages_over_in_order_and_keeps_none() {
         let mut seen = vec![];
-        let mut delivery = Delivery::new(|n, _: &DynamicImage| seen.push(n));
-        let all = pages(4);
-        delivery.deliver_from(1, &all[..2]);
-        delivery.deliver_from(2, &all[1..3]);
-        delivery.deliver_from(4, &all[3..]);
-        // A gap: position 6 when 5 was never seen is held back.
-        delivery.deliver_from(6, &all[..1]);
-        assert_eq!(delivery.delivered(), 4);
-        assert_eq!(seen, vec![1, 2, 3, 4]);
+        let mut on_page = |n, page: DynamicImage| seen.push((n, page.width()));
+        let mut pages = Pages::new(Some(&mut on_page));
+        pages.accept(page(1), |_| {}).unwrap();
+        pages.accept(page(2), |_| {}).unwrap();
+        pages.hand_over(3, vec![page(3), page(4)]);
+        assert_eq!((pages.count(), pages.delivered()), (4, 4));
+        assert!(pages.into_kept().is_empty());
+        assert_eq!(seen, vec![(1, 1), (2, 2), (3, 3), (4, 4)]);
+    }
+
+    #[test]
+    fn streamed_pages_do_not_count_toward_the_memory_cap() {
+        // A cap of 15 bytes and 10-byte pages: kept, the second is refused;
+        // streamed, every page passes because nothing is held.
+        let big = || DynamicImage::new_luma8(10, 1);
+        let mut kept = Pages::new(None).with_limit(15);
+        kept.accept(big(), |_| {}).unwrap();
+        assert!(kept.accept(big(), |_| {}).is_err());
+        let mut on_page = |_, _| {};
+        let mut streamed = Pages::new(Some(&mut on_page)).with_limit(15);
+        for _ in 0..5 {
+            streamed.accept(big(), |_| {}).unwrap();
+        }
+        assert_eq!(streamed.count(), 5);
     }
 }

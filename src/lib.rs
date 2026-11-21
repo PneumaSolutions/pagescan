@@ -139,10 +139,21 @@ impl ScanOptions {
 
 /// The result of a scan. `pages` holds every completed page, even when
 /// `error` says the scan stopped early (for example, a paper jam in a feeder).
+/// After [`scan_with_pages`], `pages` is empty and `delivered` counts the
+/// pages handed to the callback.
 #[derive(Debug, Default)]
 pub struct ScanOutcome {
     pub pages: Vec<DynamicImage>,
+    /// Pages handed to [`scan_with_pages`]'s callback instead of kept here.
+    pub delivered: usize,
     pub error: Option<ScanError>,
+}
+
+impl ScanOutcome {
+    /// Pages scanned, kept or delivered.
+    pub fn page_count(&self) -> usize {
+        self.pages.len() + self.delivered
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -238,27 +249,39 @@ pub fn list_scanners() -> Result<Vec<Device>, ScanError> {
 }
 
 /// Scan pages. `progress` is called on the calling thread while the scan runs.
+/// Every page is kept in the returned [`ScanOutcome`].
 pub fn scan(options: &ScanOptions, progress: impl FnMut(Progress)) -> ScanOutcome {
-    scan_with_pages(options, progress, |_, _| {})
+    scan_into(options, progress, None)
 }
 
-/// Scan pages, handing each page to `on_page` as soon as it is decoded,
-/// before the scan finishes. `on_page` gets the page's 1-based position and
-/// the page, already normalized to the requested color mode; it is called on
-/// the calling thread, right after the matching [`Progress::PageDone`]. Use
-/// it to show or process pages while a feeder is still running. The returned
-/// [`ScanOutcome`] still holds every page.
+/// Scan pages, streaming them: each page is handed to `on_page`, by value,
+/// as soon as it is decoded, and is not kept. `on_page` gets the page's
+/// 1-based position and the page, already normalized to the requested color
+/// mode; it is called on the calling thread, right after the matching
+/// [`Progress::PageDone`]. The returned [`ScanOutcome`] has no `pages` (its
+/// [`ScanOutcome::delivered`] counts them) and only says how the scan ended,
+/// so a long feeder run holds one page at a time, and
+/// [`MAXIMUM_SCAN_BYTES`] counts only pages not yet handed over.
 ///
 /// On macOS a page is delivered once ImageCaptureCore has written its file;
 /// a page that fails to decode ends the scan with an error, as in [`scan`].
 pub fn scan_with_pages(
     options: &ScanOptions,
     progress: impl FnMut(Progress),
-    on_page: impl FnMut(usize, &DynamicImage),
+    mut on_page: impl FnMut(usize, DynamicImage),
+) -> ScanOutcome {
+    scan_into(options, progress, Some(&mut on_page))
+}
+
+fn scan_into(
+    options: &ScanOptions,
+    progress: impl FnMut(Progress),
+    on_page: Option<common::delivery::OnPage<'_>>,
 ) -> ScanOutcome {
     if !(resolution::MINIMUM_DPI..=resolution::MAXIMUM_DPI).contains(&options.dpi) {
         return ScanOutcome {
             pages: vec![],
+            delivered: 0,
             error: Some(ScanError::new(format!(
                 "DPI must be between {} and {}.",
                 resolution::MINIMUM_DPI,
@@ -283,6 +306,7 @@ pub fn scan_with_pages(
         let _ = (progress, on_page);
         ScanOutcome {
             pages: vec![],
+            delivered: 0,
             error: Some(unsupported()),
         }
     }

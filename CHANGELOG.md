@@ -19,10 +19,12 @@ First public release.
   writing `cancel` to stdin.
 - Rust library API: `list_scanners`, `scan`, `cancel`, `stuck_driver_threads`,
   and `output::save`.
-- `scan_with_pages`: like `scan`, but hands each page to a callback as soon
-  as it is decoded, so a program can show or process pages while a feeder is
-  still running. Added for Paperback's "announce each page" flow. The CLI is
-  unchanged.
+- `scan_with_pages`: streams a scan. Each page is handed to a callback, by
+  value, as soon as it is decoded, and is not kept, so a long feeder run
+  holds one page at a time and the 4 GB memory cap counts only pages not yet
+  handed over. `ScanOutcome::delivered` counts the pages handed over, and
+  `ScanOutcome::page_count()` counts all of them. Added for Paperback's
+  "announce each page" flow. The CLI is unchanged.
 - Linux backend using SANE, loaded at run time with `libloading` (no
   build-time dependency). Works with any SANE backend, including
   sane-airscan for network scanners. Tested in CI against SANE's `test`

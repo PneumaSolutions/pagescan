@@ -10,7 +10,9 @@ mod sources;
 
 use crate::{
     ColorMode, Device, MAXIMUM_PAGES, Progress, ScanError, ScanOptions, ScanOutcome, Source,
-    SourceKind, common::delivery::Delivery, decode, output, resolution,
+    SourceKind,
+    common::delivery::{OnPage, Pages},
+    output, resolution,
 };
 use ffi::{Api, SANE_Handle, SANE_Int, SANE_Option_Descriptor, SANE_Parameters, SANE_Word};
 use image::DynamicImage;
@@ -386,18 +388,21 @@ fn display_name(id: &str, vendor: &str, model: &str) -> String {
 pub fn scan(
     options: &ScanOptions,
     mut progress: impl FnMut(Progress),
-    on_page: impl FnMut(usize, &DynamicImage),
+    on_page: Option<OnPage<'_>>,
 ) -> ScanOutcome {
-    let mut pages = vec![];
-    let mut delivery = Delivery::new(on_page);
-    let result = scan_into(options, &mut pages, &mut progress, &mut delivery);
-    delivery.catch_up(&pages);
+    let mut pages = Pages::new(on_page);
+    let result = scan_into(options, &mut pages, &mut progress);
     let error = match result {
-        Ok(()) if pages.is_empty() => Some(ScanError::new("The scanner returned no pages.")),
+        Ok(()) if pages.count() == 0 => Some(ScanError::new("The scanner returned no pages.")),
         Ok(()) => None,
         Err(e) => Some(e),
     };
-    ScanOutcome { pages, error }
+    let delivered = pages.delivered();
+    ScanOutcome {
+        pages: pages.into_kept(),
+        delivered,
+        error,
+    }
 }
 
 fn stop_reason(deadline: Instant) -> Option<ScanError> {
@@ -410,11 +415,10 @@ fn stop_reason(deadline: Instant) -> Option<ScanError> {
     }
 }
 
-fn scan_into<F: FnMut(usize, &DynamicImage)>(
+fn scan_into(
     options: &ScanOptions,
-    pages: &mut Vec<DynamicImage>,
+    pages: &mut Pages<'_>,
     progress: &mut impl FnMut(Progress),
-    delivery: &mut Delivery<F>,
 ) -> Result<(), ScanError> {
     let deadline = crate::deadline(options.timeout);
     let api = ffi::api()?;
@@ -435,7 +439,7 @@ fn scan_into<F: FnMut(usize, &DynamicImage)>(
         match status {
             ffi::STATUS_GOOD => {}
             // A feeder that runs out after some pages has finished normally.
-            ffi::STATUS_NO_DOCS if feeder && !pages.is_empty() => return Ok(()),
+            ffi::STATUS_NO_DOCS if feeder && pages.count() > 0 => return Ok(()),
             ffi::STATUS_CANCELLED => {
                 return Err(
                     stop_reason(deadline).unwrap_or_else(|| ScanError::new(ffi::explain(status)))
@@ -445,14 +449,13 @@ fn scan_into<F: FnMut(usize, &DynamicImage)>(
         }
         let page = read_page(&handle, deadline, progress)?;
         let page = output::normalize(page, options.color);
-        decode::check_total(pages, &page).map_err(ScanError::new)?;
-        pages.push(page);
-        progress(Progress::PageDone(pages.len()));
-        delivery.catch_up(pages);
+        pages
+            .accept(page, |n| progress(Progress::PageDone(n)))
+            .map_err(ScanError::new)?;
         if !feeder {
             return Ok(());
         }
-        if pages.len() >= MAXIMUM_PAGES {
+        if pages.count() >= MAXIMUM_PAGES {
             return Err(ScanError::new(format!(
                 "The scan reached {MAXIMUM_PAGES} pages."
             )));

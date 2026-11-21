@@ -61,7 +61,7 @@ pub fn check_total(pages: &[DynamicImage], next: &DynamicImage) -> Result<(), St
     check_total_within(pages, next, MAXIMUM_SCAN_BYTES)
 }
 
-fn check_total_within(
+pub(crate) fn check_total_within(
     pages: &[DynamicImage],
     next: &DynamicImage,
     limit: u64,

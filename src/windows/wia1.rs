@@ -293,7 +293,7 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
     }
     .into();
     loop {
-        if state.lock().map_err(|e| error(e.to_string()))?.pages.len() >= crate::MAXIMUM_PAGES {
+        if state.lock().map_err(|e| error(e.to_string()))?.total() >= crate::MAXIMUM_PAGES {
             return Err(error(format!(
                 "The scan reached {} pages.",
                 crate::MAXIMUM_PAGES
@@ -322,7 +322,7 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
                     return Err(stop);
                 }
                 // A feeder that runs out after some pages is done.
-                if feeder && e.code() == WIA_ERROR_PAPER_EMPTY && !state.pages.is_empty() {
+                if feeder && e.code() == WIA_ERROR_PAPER_EMPTY && state.total() > 0 {
                     return Ok(());
                 }
                 return Err(e);

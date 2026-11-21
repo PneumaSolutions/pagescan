@@ -195,9 +195,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 `scan` returns decoded `image::DynamicImage` pages, so you can process them
-in memory without saving. `scan_with_pages` also hands each page to a callback
-as soon as it is decoded, before the scan finishes, for programs that show
-or read pages while a feeder is still running. `pagescan::cancel()` stops a running scan from
+in memory without saving. `scan_with_pages` streams instead: each page goes to a
+callback, by value, as soon as it is decoded, and is not kept in the
+outcome, for programs that show or read pages while a feeder is still
+running; the memory cap then counts only pages not yet handed over. `pagescan::cancel()` stops a running scan from
 any thread.
 
 Threading: on Windows the library runs each operation on its own thread

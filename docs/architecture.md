@@ -6,6 +6,7 @@ src/
   lib.rs           Public API and shared types; dispatches to a backend
   common/          Platform-independent code
     decode.rs      Bounded decoding of page images from drivers; memory limits
+    delivery.rs    Pages kept for the outcome, or streamed to a scan_with_pages callback
     output.rs      Color normalization, PNG/JPEG encoding, file naming, saving
     pdf.rs         Minimal image-only PDF writer (one JPEG per page)
     resolution.rs  DPI capability checks shared by the backends
@@ -29,7 +30,9 @@ tests/escl/fake_escl.py  Simulated eSCL network scanner for CI (through sane-air
 ## Public API
 
 `list_scanners() -> Result<Vec<Device>, ScanError>`, `scan(&ScanOptions,
-progress) -> ScanOutcome` and `cancel()` are the whole scanning API.
+progress) -> ScanOutcome`, its streaming form `scan_with_pages` (each page
+handed to a callback by value and not kept) and `cancel()` are the whole
+scanning API.
 `ScanOutcome` always carries the pages that were captured, plus an optional
 error, so a feeder jam on page 5 still returns pages 1 to 4. Saving is
 separate (`output::save`), so library users can keep pages in memory.
