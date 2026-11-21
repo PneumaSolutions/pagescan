@@ -120,8 +120,20 @@ pub struct ScanOptions {
     pub color: ColorMode,
     /// Scan both sides (feeder only).
     pub duplex: bool,
-    /// Give up after this long.
+    /// Give up after this long. On Windows and Linux this holds even when the
+    /// driver stops responding: the scan returns the pages it has about 30
+    /// seconds after the timeout (or after [`cancel`]) and leaves the
+    /// driver's thread behind (see [`stuck_driver_threads`]). On macOS the
+    /// scanner is asked to stop, and the scan returns at most 15 seconds
+    /// later.
     pub timeout: Duration,
+    /// macOS only, for GUI apps that scan from their main thread: while the
+    /// scan waits for the scanner, also dispatch the app's pending AppKit
+    /// events, so its windows respond and a Stop button can call [`cancel`].
+    /// The app's event handlers then run during the scan, so it must keep
+    /// them from starting another scan. Ignored elsewhere, and by programs
+    /// without an `NSApplication`.
+    pub app_events: bool,
 }
 
 impl ScanOptions {
@@ -133,6 +145,7 @@ impl ScanOptions {
             color: ColorMode::Color,
             duplex: false,
             timeout: Duration::from_secs(900),
+            app_events: false,
         }
     }
 }

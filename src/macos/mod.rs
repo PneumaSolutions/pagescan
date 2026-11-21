@@ -4,9 +4,15 @@
 //! but nobody has run it against a real scanner.
 //!
 //! ImageCaptureCore is asynchronous and delivers delegate callbacks on the
-//! main thread, so every public function here must run on the main thread.
-//! It pumps the main run loop until the callback it is waiting for arrives,
-//! or until a timeout.
+//! main thread, with no way to ask for another thread or queue, so every
+//! public function here must run on the main thread. It pumps the main run
+//! loop until the callback it is waiting for arrives, or until a timeout.
+//! Running the run loop does not dispatch an application's window events,
+//! so a GUI app scanning from its main thread would not respond (its Stop
+//! button could not be pressed) until the scan ended. With
+//! [`crate::ScanOptions::app_events`], pending AppKit events are dispatched
+//! too while waiting, so the app stays responsive and can call
+//! [`crate::cancel`].
 //!
 //! Flow: browse for scanners (USB, shared, Bonjour/eSCL network), open a
 //! session, select the functional unit (flatbed or feeder), configure it,
@@ -20,8 +26,9 @@ use crate::{
 };
 use image::DynamicImage;
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, rc::Retained,
-    runtime::ProtocolObject,
+    DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
+    rc::Retained,
+    runtime::{AnyClass, AnyObject, Bool, ProtocolObject},
 };
 use objc2_foundation::{
     NSDate, NSDefaultRunLoopMode, NSError, NSIndexSet, NSNotFound, NSObject, NSObjectProtocol,
@@ -42,6 +49,8 @@ use std::{
 };
 
 static CANCELLED: AtomicBool = AtomicBool::new(false);
+/// Set for the length of a scan whose options ask for app events.
+static APP_EVENTS: AtomicBool = AtomicBool::new(false);
 
 pub fn cancel() {
     CANCELLED.store(true, Ordering::Release);
@@ -196,14 +205,64 @@ impl Delegate {
     }
 }
 
-/// Run the current (main) run loop for up to 50 ms.
+/// Run the current (main) run loop for up to 50 ms, dispatching the app's
+/// own events first when the scan asked for that.
 fn run_briefly() {
+    if APP_EVENTS.load(Ordering::Acquire) {
+        dispatch_app_events();
+    }
     let limit = NSDate::dateWithTimeIntervalSinceNow(0.05);
     let ran =
         NSRunLoop::currentRunLoop().runMode_beforeDate(unsafe { NSDefaultRunLoopMode }, &limit);
     if !ran {
         // No input sources yet; avoid spinning.
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Hand pending AppKit events (key presses, clicks) to the application, as
+/// its own event loop would, when the process is an AppKit app. A command
+/// line program has no `NSApplication` class loaded, and nothing happens.
+fn dispatch_app_events() {
+    let Some(class) = AnyClass::get(c"NSApplication") else {
+        return;
+    };
+    // SAFETY: on the main thread (checked by every caller's MainThreadMarker);
+    // `sharedApplication` returns the app the GUI program created.
+    let app: Option<Retained<AnyObject>> = unsafe { msg_send![class, sharedApplication] };
+    let Some(app) = app else { return };
+    let past = NSDate::distantPast();
+    // A bound, so a flood of events cannot keep the scan from being serviced.
+    for _ in 0..64 {
+        // SAFETY: NSEventMaskAny, a date, a run loop mode and a BOOL, as
+        // -[NSApplication nextEventMatchingMask:untilDate:inMode:dequeue:]
+        // takes them; the event is retained for the call that sends it.
+        let event: Option<Retained<AnyObject>> = unsafe {
+            msg_send![
+                &app,
+                nextEventMatchingMask: usize::MAX,
+                untilDate: &*past,
+                inMode: NSDefaultRunLoopMode,
+                dequeue: Bool::YES
+            ]
+        };
+        let Some(event) = event else { break };
+        // SAFETY: an event the application itself just dequeued.
+        let () = unsafe { msg_send![&app, sendEvent: &*event] };
+    }
+}
+
+/// Clears [`APP_EVENTS`] when the scan ends, however it ends.
+struct AppEvents;
+impl AppEvents {
+    fn start(enabled: bool) -> Self {
+        APP_EVENTS.store(enabled, Ordering::Release);
+        Self
+    }
+}
+impl Drop for AppEvents {
+    fn drop(&mut self) {
+        APP_EVENTS.store(false, Ordering::Release);
     }
 }
 
@@ -666,6 +725,7 @@ pub fn scan(
         Err(e) => return fail(e.message),
     };
     CANCELLED.store(false, Ordering::Release);
+    let _app_events = AppEvents::start(options.app_events);
     let deadline = crate::deadline(options.timeout);
     let delegate = Delegate::new(mtm);
     let browser = browse(&delegate, Some(&options.device));
