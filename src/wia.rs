@@ -1,0 +1,674 @@
+//! WIA 2.0 scanning. Every call runs on its own thread with a fresh
+//! multithreaded COM apartment, so callers never need to set up COM.
+use crate::{
+    ColorMode, Device, MAXIMUM_PAGE_BYTES, MAXIMUM_PAGE_PIXELS, MAXIMUM_PAGES, Progress, ScanError,
+    ScanOptions, ScanOutcome, Source, SourceChoice, SourceKind, output, resolution,
+    wia_stream::{self, PageBuffer},
+};
+use image::DynamicImage;
+use std::{
+    io::Cursor,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Instant,
+};
+use windows::{
+    Win32::{
+        Devices::ImageAcquisition::*,
+        System::{
+            Com::{StructuredStorage::*, *},
+            Variant::VT_I4,
+        },
+    },
+    core::{BSTR, Error, GUID, HRESULT, Interface, Result, implement},
+};
+
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+
+pub fn cancel() {
+    CANCELLED.store(true, Ordering::Release);
+}
+
+fn error(message: impl AsRef<str>) -> Error {
+    Error::new(HRESULT(0x80004005u32 as i32), message.as_ref())
+}
+fn io_error(e: impl std::fmt::Display) -> Error {
+    error(e.to_string())
+}
+
+struct Apartment;
+impl Apartment {
+    fn enter() -> Result<Self> {
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        }
+        Ok(Self)
+    }
+}
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+}
+
+/// Run `work` on a new thread inside its own COM apartment.
+fn on_com_thread<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let _apartment = Apartment::enter()?;
+                work()
+            })
+            .join()
+            .unwrap_or_else(|_| Err(error("The scanner thread stopped unexpectedly.")))
+    })
+}
+
+struct Property(PROPVARIANT);
+impl Drop for Property {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = PropVariantClear(&mut self.0);
+        }
+    }
+}
+fn spec(id: u32) -> PROPSPEC {
+    PROPSPEC {
+        ulKind: PRSPEC_PROPID,
+        Anonymous: PROPSPEC_0 { propid: id },
+    }
+}
+fn property(storage: &IWiaPropertyStorage, id: u32) -> Result<Property> {
+    let mut value = Property(PROPVARIANT::default());
+    unsafe {
+        storage.ReadMultiple(1, &spec(id), &mut value.0)?;
+    }
+    Ok(value)
+}
+fn number(storage: &IWiaPropertyStorage, id: u32) -> Result<i32> {
+    unsafe { PropVariantToInt32(&property(storage, id)?.0) }
+}
+fn guid(storage: &IWiaPropertyStorage, id: u32) -> Result<GUID> {
+    unsafe { PropVariantToGUID(&property(storage, id)?.0) }
+}
+fn text(storage: &IWiaPropertyStorage, id: u32) -> Result<String> {
+    let value = property(storage, id)?;
+    let text = unsafe { PropVariantToStringAlloc(&value.0)? };
+    let result = unsafe { text.to_string() };
+    unsafe {
+        CoTaskMemFree(Some(text.0.cast()));
+    }
+    result.map_err(io_error)
+}
+fn write_number(storage: &IWiaPropertyStorage, id: u32, value: i32) -> Result<()> {
+    let mut variant = Property(PROPVARIANT::default());
+    unsafe {
+        (*variant.0.Anonymous.Anonymous).vt = VT_I4;
+        (*variant.0.Anonymous.Anonymous).Anonymous.lVal = value;
+        storage.WriteMultiple(1, &spec(id), &variant.0, 2)?;
+    }
+    Ok(())
+}
+/// Write a number and confirm the driver kept it.
+fn set_number(storage: &IWiaPropertyStorage, id: u32, value: i32, what: &str) -> Result<()> {
+    write_number(storage, id, value)?;
+    if number(storage, id)? != value {
+        return Err(error(format!(
+            "The scanner did not accept the {what} setting."
+        )));
+    }
+    Ok(())
+}
+
+/// Read a property's allowed values: `(is_range, values)`, or `None` if fixed.
+fn allowed(storage: &IWiaPropertyStorage, id: u32) -> Result<Option<(bool, Vec<i32>)>> {
+    let mut flags = 0;
+    let mut value = Property(PROPVARIANT::default());
+    unsafe {
+        storage.GetPropertyAttributes(1, &spec(id), &mut flags, &mut value.0)?;
+    }
+    if flags & (WIA_PROP_RANGE | WIA_PROP_LIST) == 0 {
+        return Ok(None);
+    }
+    let mut values = [0; 256];
+    let mut count = 0;
+    unsafe {
+        PropVariantToInt32Vector(&value.0, &mut values, &mut count)?;
+    }
+    let count = (count as usize).min(values.len());
+    Ok(Some((
+        flags & WIA_PROP_RANGE != 0,
+        values[..count].to_vec(),
+    )))
+}
+
+fn require_dpi_support(storage: &IWiaPropertyStorage, id: u32, dpi: u32) -> Result<()> {
+    let ok = match allowed(storage, id)? {
+        // A fixed/read-only property can still truthfully report the DPI.
+        None => number(storage, id)? == dpi as i32,
+        Some((range, values)) => resolution::supported(dpi, range, &values),
+    };
+    if ok {
+        return Ok(());
+    }
+    let choices = allowed(storage, id)
+        .ok()
+        .flatten()
+        .map(|(range, values)| resolution::choices(range, &values))
+        .unwrap_or_default();
+    Err(error(if choices.is_empty() {
+        format!("This scanner source does not support {dpi} DPI.")
+    } else {
+        let list: Vec<String> = choices.iter().map(i32::to_string).collect();
+        format!(
+            "This scanner source does not support {dpi} DPI. Supported: {}.",
+            list.join(", ")
+        )
+    }))
+}
+
+fn set_format(storage: &IWiaPropertyStorage) -> Result<()> {
+    let value = Property(unsafe { InitPropVariantFromCLSID(&WiaImgFmt_BMP)? });
+    unsafe {
+        storage.WriteMultiple(1, &spec(WIA_IPA_FORMAT), &value.0, 2)?;
+    }
+    if guid(storage, WIA_IPA_FORMAT)? != WiaImgFmt_BMP {
+        return Err(error("The scanner did not accept bitmap transfer format."));
+    }
+    Ok(())
+}
+
+/// Best effort: every page is converted to the requested mode after transfer,
+/// so a driver that refuses (for example, a gray-only scanner) still works.
+fn set_color(storage: &IWiaPropertyStorage, color: ColorMode) {
+    let (data_type, depth) = match color {
+        ColorMode::Color => (WIA_DATA_COLOR, 24),
+        ColorMode::Gray => (WIA_DATA_GRAYSCALE, 8),
+    };
+    if write_number(storage, WIA_IPA_DATATYPE, data_type as i32).is_ok() {
+        // Most drivers set the depth from the data type; some need it set.
+        let _ = write_number(storage, WIA_IPA_DEPTH, depth);
+    }
+}
+
+/// Ask for the full scan area at the current DPI. Best effort: drivers that
+/// do not report a bed size keep their default area.
+fn set_full_area(storage: &IWiaPropertyStorage, dpi: u32) {
+    let (Ok(width), Ok(height)) = (
+        number(storage, WIA_IPS_MAX_HORIZONTAL_SIZE),
+        number(storage, WIA_IPS_MAX_VERTICAL_SIZE),
+    ) else {
+        return;
+    };
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    // Sizes are in thousandths of an inch.
+    let pixels = |size: i32| (i64::from(size) * i64::from(dpi) / 1000) as i32;
+    let _ = write_number(storage, WIA_IPS_XPOS, 0);
+    let _ = write_number(storage, WIA_IPS_YPOS, 0);
+    let _ = write_number(storage, WIA_IPS_XEXTENT, pixels(width));
+    let _ = write_number(storage, WIA_IPS_YEXTENT, pixels(height));
+}
+
+fn manager() -> Result<IWiaDevMgr2> {
+    unsafe { CoCreateInstance(&WiaDevMgr2, None, CLSCTX_LOCAL_SERVER) }
+}
+
+pub fn devices() -> std::result::Result<Vec<Device>, ScanError> {
+    on_com_thread(|| {
+        let enumerator = unsafe { manager()?.EnumDeviceInfo(WIA_DEVINFO_ENUM_LOCAL as i32)? };
+        let mut found = Vec::new();
+        for _ in 0..100 {
+            let mut storage = None;
+            let mut count = 0;
+            unsafe {
+                enumerator.Next(1, &mut storage, &mut count)?;
+            }
+            if count == 0 {
+                break;
+            }
+            let storage = storage.ok_or_else(|| error("Invalid scanner information."))?;
+            // StiDeviceTypeScanner
+            if number(&storage, WIA_DIP_DEV_TYPE)? & 0xffff == 1 {
+                found.push((
+                    text(&storage, WIA_DIP_DEV_ID)?,
+                    text(&storage, WIA_DIP_DEV_NAME)?,
+                ));
+            }
+        }
+        if found.is_empty() {
+            crate::discovery::check_registered_providers().map_err(io_error)?;
+        }
+        Ok(found
+            .into_iter()
+            .map(|(id, name)| match sources_inner(&id) {
+                Ok(sources) => Device {
+                    id,
+                    name,
+                    sources,
+                    error: None,
+                },
+                Err(e) => Device {
+                    id,
+                    name,
+                    sources: vec![],
+                    error: Some(explain(&e)),
+                },
+            })
+            .collect())
+    })
+    .map_err(scan_error)
+}
+
+fn items(parent: &IWiaItem2, result: &mut Vec<IWiaItem2>, depth: usize) -> Result<()> {
+    if depth > 16 || result.len() >= 1000 {
+        return Err(error("Scanner source tree exceeds the supported limit."));
+    }
+    if unsafe { parent.GetItemType()? } & WiaItemTypeFolder as i32 == 0 {
+        return Ok(());
+    }
+    let enumeration = unsafe { parent.EnumChildItems(None)? };
+    loop {
+        let mut item = None;
+        let mut count = 0;
+        unsafe {
+            enumeration.Next(1, &mut item, &mut count)?;
+        }
+        if count == 0 {
+            break;
+        }
+        let item = item.ok_or_else(|| error("Invalid scanner source."))?;
+        result.push(item.clone());
+        items(&item, result, depth + 1)?;
+    }
+    Ok(())
+}
+fn all_items(root: &IWiaItem2) -> Result<Vec<IWiaItem2>> {
+    let mut result = vec![];
+    items(root, &mut result, 0)?;
+    Ok(result)
+}
+fn supports_duplex(root: &IWiaItem2) -> bool {
+    root.cast::<IWiaPropertyStorage>()
+        .ok()
+        .and_then(|s| number(&s, WIA_DPS_DOCUMENT_HANDLING_CAPABILITIES).ok())
+        .is_some_and(|n| n & DUP as i32 != 0)
+}
+fn source_supports_duplex(storage: &IWiaPropertyStorage, root: &IWiaItem2) -> bool {
+    let mut attributes = Property(PROPVARIANT::default());
+    let mut flags = 0;
+    let mut values = [0i32; 2];
+    let mut count = 0;
+    let advertised = unsafe {
+        storage
+            .GetPropertyAttributes(
+                1,
+                &spec(WIA_IPS_DOCUMENT_HANDLING_SELECT),
+                &mut flags,
+                &mut attributes.0,
+            )
+            .is_ok()
+            && flags & WIA_PROP_FLAG != 0
+            && PropVariantToInt32Vector(&attributes.0, &mut values, &mut count).is_ok()
+            && count == 2
+            && values[WIA_FLAG_VALUES as usize] & DUPLEX as i32 != 0
+    };
+    advertised || supports_duplex(root)
+}
+
+/// Flatbed and feeder items under a device root.
+fn source_items(root: &IWiaItem2) -> Result<Vec<(Source, IWiaItem2)>> {
+    let mut result = Vec::new();
+    for item in all_items(root)? {
+        let storage: IWiaPropertyStorage = item.cast()?;
+        let Ok(category) = guid(&storage, WIA_IPA_ITEM_CATEGORY) else {
+            continue;
+        };
+        let kind = if category == WIA_CATEGORY_FLATBED {
+            SourceKind::Flatbed
+        } else if category == WIA_CATEGORY_FEEDER {
+            SourceKind::Feeder
+        } else {
+            continue;
+        };
+        let source = Source {
+            id: text(&storage, WIA_IPA_FULL_ITEM_NAME)?,
+            kind,
+            duplex: kind == SourceKind::Feeder && source_supports_duplex(&storage, root),
+        };
+        result.push((source, item));
+    }
+    Ok(result)
+}
+fn sources_inner(device: &str) -> Result<Vec<Source>> {
+    let root = unsafe { manager()?.CreateDevice(0, &BSTR::from(device))? };
+    Ok(source_items(&root)?.into_iter().map(|(s, _)| s).collect())
+}
+
+struct CaptureState {
+    pages: Vec<DynamicImage>,
+    stream: Option<PageBuffer>,
+    deadline: Instant,
+    color: ColorMode,
+    progress: mpsc::Sender<Progress>,
+}
+
+#[implement(IWiaTransferCallback)]
+struct Callback {
+    state: Arc<Mutex<CaptureState>>,
+}
+
+fn decode_bmp(bytes: &[u8]) -> Result<DynamicImage> {
+    let (width, height) =
+        image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Bmp)
+            .into_dimensions()
+            .map_err(io_error)?;
+    // Check dimensions before allocating decoded pixels.
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAXIMUM_PAGE_PIXELS {
+        return Err(error("Scanned page dimensions exceed the supported limit."));
+    }
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Bmp);
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAXIMUM_PAGE_PIXELS * 4);
+    reader.limits(limits);
+    reader.decode().map_err(io_error)
+}
+
+fn finish_page(state: &mut CaptureState) -> Result<()> {
+    let Some(buffer) = state.stream.take() else {
+        return Ok(());
+    };
+    let page = {
+        let buffer = buffer.lock().map_err(io_error)?;
+        decode_bmp(buffer.get_ref())?
+    };
+    state.pages.push(output::normalize(page, state.color));
+    let _ = state.progress.send(Progress::PageDone(state.pages.len()));
+    Ok(())
+}
+
+fn stopped(state: &CaptureState) -> Option<Error> {
+    if CANCELLED.load(Ordering::Acquire) {
+        Some(error("The scan was cancelled."))
+    } else if Instant::now() >= state.deadline {
+        Some(error("The scan timed out."))
+    } else {
+        None
+    }
+}
+
+impl IWiaTransferCallback_Impl for Callback_Impl {
+    fn TransferCallback(&self, _: i32, parameters: *const WiaTransferParams) -> Result<()> {
+        if parameters.is_null() {
+            return Err(error("Missing scanner progress."));
+        }
+        let p = unsafe { &*parameters };
+        let mut state = self.state.lock().map_err(io_error)?;
+        if let Some(e) = stopped(&state) {
+            return Err(e);
+        }
+        p.hrErrorStatus.ok()?;
+        if p.ulTransferredBytes > MAXIMUM_PAGE_BYTES {
+            return Err(error("Scanned page exceeded the size limit."));
+        }
+        match p.lMessage as u32 {
+            WIA_TRANSFER_MSG_END_OF_STREAM => finish_page(&mut state)?,
+            WIA_TRANSFER_MSG_STATUS => {
+                let _ = state
+                    .progress
+                    .send(Progress::Percent(p.lPercentComplete.clamp(0, 100)));
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+    fn GetNextStream(&self, _: i32, _: &BSTR, _: &BSTR) -> Result<IStream> {
+        let mut state = self.state.lock().map_err(io_error)?;
+        if let Some(e) = stopped(&state) {
+            return Err(e);
+        }
+        if state.stream.is_some() {
+            return Err(error(
+                "The driver requested another page before completing the current page.",
+            ));
+        }
+        if state.pages.len() >= MAXIMUM_PAGES {
+            return Err(error(format!("The scan reached {MAXIMUM_PAGES} pages.")));
+        }
+        let (stream, buffer) = wia_stream::create();
+        state.stream = Some(buffer);
+        Ok(stream)
+    }
+}
+
+fn pick<'a>(
+    sources: &'a [(Source, IWiaItem2)],
+    choice: &SourceChoice,
+) -> Result<&'a (Source, IWiaItem2)> {
+    let found = match choice {
+        SourceChoice::Auto => sources
+            .iter()
+            .find(|(s, _)| s.kind == SourceKind::Flatbed)
+            .or_else(|| sources.first()),
+        SourceChoice::Flatbed => sources.iter().find(|(s, _)| s.kind == SourceKind::Flatbed),
+        SourceChoice::Feeder => sources.iter().find(|(s, _)| s.kind == SourceKind::Feeder),
+        SourceChoice::Id(id) => sources.iter().find(|(s, _)| &s.id == id),
+    };
+    found.ok_or_else(|| error("The scanner does not have the requested source."))
+}
+
+fn configure(options: &ScanOptions, source: &Source, item: &IWiaItem2) -> Result<()> {
+    let storage: IWiaPropertyStorage = item.cast()?;
+    if options.duplex && !source.duplex {
+        return Err(error(
+            "The selected source does not support two-sided scanning.",
+        ));
+    }
+    if source.kind == SourceKind::Feeder {
+        let sides = if options.duplex { DUPLEX } else { FRONT_ONLY };
+        set_number(
+            &storage,
+            WIA_IPS_DOCUMENT_HANDLING_SELECT,
+            sides as i32,
+            "sides",
+        )?;
+        // 0 = scan every page in the feeder.
+        set_number(&storage, WIA_IPS_PAGES, 0, "page count")?;
+    }
+    set_format(&storage)?;
+    set_color(&storage, options.color);
+    let dpi = options.dpi;
+    let axes = [WIA_IPS_XRES, WIA_IPS_YRES];
+    let unsupported = || {
+        error(format!(
+            "The scanner did not accept {dpi} DPI on both axes."
+        ))
+    };
+    for axis in axes {
+        require_dpi_support(&storage, axis, dpi)?;
+    }
+    resolution::configure(
+        dpi,
+        |axis, value| {
+            if number(&storage, axes[axis])? == value as i32 {
+                return Ok(());
+            }
+            set_number(&storage, axes[axis], value as i32, "resolution").map_err(|_| unsupported())
+        },
+        |axis| {
+            number(&storage, axes[axis])
+                .map(|value| value as u32)
+                .map_err(|_| unsupported())
+        },
+        unsupported,
+    )?;
+    set_full_area(&storage, dpi);
+    Ok(())
+}
+
+pub fn scan(options: &ScanOptions, mut progress: impl FnMut(Progress)) -> ScanOutcome {
+    if !(resolution::MINIMUM_DPI..=resolution::MAXIMUM_DPI).contains(&options.dpi) {
+        return ScanOutcome {
+            pages: vec![],
+            error: Some(ScanError::new(format!(
+                "DPI must be between {} and {}.",
+                resolution::MINIMUM_DPI,
+                resolution::MAXIMUM_DPI
+            ))),
+        };
+    }
+    CANCELLED.store(false, Ordering::Release);
+    let (sender, receiver) = mpsc::channel();
+    let state = Arc::new(Mutex::new(CaptureState {
+        pages: vec![],
+        stream: None,
+        deadline: Instant::now() + options.timeout,
+        color: options.color,
+        progress: sender,
+    }));
+    let result = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| -> Result<()> {
+            let _apartment = Apartment::enter()?;
+            let device = BSTR::from(options.device.as_str());
+            let root = unsafe { manager()?.CreateDevice(0, &device)? };
+            let sources = source_items(&root)?;
+            let (source, item) = pick(&sources, &options.source)?;
+            configure(options, source, item)?;
+            let callback: IWiaTransferCallback = Callback {
+                state: state.clone(),
+            }
+            .into();
+            let transfer: IWiaTransfer = item.cast()?;
+            unsafe { transfer.Download(0, &callback) }
+        });
+        while !worker.is_finished() {
+            if let Ok(event) = receiver.recv_timeout(std::time::Duration::from_millis(100)) {
+                progress(event);
+            }
+        }
+        for event in receiver.try_iter() {
+            progress(event);
+        }
+        worker
+            .join()
+            .unwrap_or_else(|_| Err(error("The scanner thread stopped unexpectedly.")))
+    });
+    // The driver may still hold the callback, so take the pages out of the
+    // shared state instead of unwrapping it.
+    let (pages, incomplete) = {
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        (std::mem::take(&mut state.pages), state.stream.is_some())
+    };
+    let error = match result {
+        Ok(()) if incomplete => Some(ScanError::new(
+            "The scanner ended the transfer with an incomplete page.",
+        )),
+        Ok(()) if pages.is_empty() => Some(ScanError::new("The scanner returned no pages.")),
+        Ok(()) => None,
+        // A feeder that runs out of paper after some pages has finished normally.
+        Err(e) if e.code() == WIA_ERROR_PAPER_EMPTY && !pages.is_empty() => None,
+        Err(e) => Some(scan_error(e)),
+    };
+    ScanOutcome { pages, error }
+}
+
+fn scan_error(e: Error) -> ScanError {
+    ScanError {
+        message: explain(&e),
+        hresult: Some(e.code().0 as u32),
+    }
+}
+
+fn explain(e: &Error) -> String {
+    match e.code().0 as u32 {
+        0x80210002 => "The scanner reported a paper jam.".into(),
+        0x80210003 => "The document feeder is empty.".into(),
+        0x80210006 => "The scanner is busy. Close other scanning programs and try again.".into(),
+        0x80210005 | 0x8021000a => {
+            "The scanner is unavailable. Check its power and connection.".into()
+        }
+        0x80210016 => "The scanner cover is open.".into(),
+        _ => {
+            let message = e.message();
+            if message.is_empty() {
+                format!("Scanner error 0x{:08X}.", e.code().0 as u32)
+            } else {
+                message
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn callback_collects_ordered_pages_and_rejects_partial_page() {
+        let (sender, receiver) = mpsc::channel();
+        let state = Arc::new(Mutex::new(CaptureState {
+            pages: vec![],
+            stream: None,
+            deadline: Instant::now() + Duration::from_secs(5),
+            color: ColorMode::Gray,
+            progress: sender,
+        }));
+        let callback: IWiaTransferCallback = Callback {
+            state: state.clone(),
+        }
+        .into();
+        let mut bmp = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(2, 3)
+            .write_to(&mut bmp, image::ImageFormat::Bmp)
+            .unwrap();
+        let end = WiaTransferParams {
+            lMessage: WIA_TRANSFER_MSG_END_OF_STREAM as i32,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let stream = unsafe { callback.GetNextStream(0, &BSTR::new(), &BSTR::new()) }.unwrap();
+            assert!(unsafe { callback.GetNextStream(0, &BSTR::new(), &BSTR::new()) }.is_err());
+            unsafe {
+                stream
+                    .Write(
+                        bmp.get_ref().as_ptr().cast(),
+                        bmp.get_ref().len() as u32,
+                        None,
+                    )
+                    .ok()
+                    .unwrap();
+            }
+            unsafe { callback.TransferCallback(0, &end) }.unwrap();
+        }
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.pages.len(), 2);
+            assert!(matches!(state.pages[0], DynamicImage::ImageLuma8(_)));
+            assert_eq!((state.pages[1].width(), state.pages[1].height()), (2, 3));
+        }
+        let stream = unsafe { callback.GetNextStream(0, &BSTR::new(), &BSTR::new()) }.unwrap();
+        unsafe {
+            stream
+                .Write(b"broken".as_ptr().cast(), 6, None)
+                .ok()
+                .unwrap();
+        }
+        assert!(unsafe { callback.TransferCallback(0, &end) }.is_err());
+        assert_eq!(state.lock().unwrap().pages.len(), 2);
+        let done: Vec<_> = receiver
+            .try_iter()
+            .filter_map(|p| match p {
+                Progress::PageDone(n) => Some(n),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(done, vec![1, 2]);
+    }
+}
