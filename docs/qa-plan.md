@@ -329,7 +329,7 @@ Rules:
 9. **Sign and Gate 2.** The release manager signs, notarizes, regenerates checksums and updates the draft release. Testers run the signed-build suite on the downloaded files.
 10. **Publish.** After Gate 2 passes, publish the release and update README Status and CHANGELOG. Post "pagescan 0.1.0 released" in the thread.
 
-A small bug-fix release still runs the release gate suite and the signed-build suite; charters can drop to one per tester (`--per-tester 1`).
+A small bug-fix release still runs the release gate suite and the signed-build suite; assign only P1 core cases and one charter each (`--priorities P1 --per-tester 1`).
 
 ## Loading into Ops Hub
 

@@ -8,13 +8,13 @@ Reads docs/qa/test-cases.yaml and prints who runs what:
 2. Exploratory charters: each tester gets a different set, on one of their own
    machines, with screen reader or hardware varied across testers.
 
-The seed is the release string (for example "pagescan@0.1.0-rc.1"), so anyone
-who runs the same command on the same files gets the same assignments.
+The seed is the release string (for example "pagescan@0.1.0-rc.1" or
+"help-me-here@0.2.0"), so anyone who runs the same command on the same files gets the same assignments.
 
 Usage:
     python3 docs/qa/assign.py --release 0.1.0-rc.1
-    python3 docs/qa/assign.py --release 0.1.0-rc.1 --focus macos,cancel \
-        --history docs/qa/cycles/ --json docs/qa/cycles/0.1.0-rc.1.json
+    python3 docs/qa/assign.py --release 0.1.0-rc.2 --priorities P1 --per-tester 1
+    python3 docs/qa/assign.py --release 0.1.0-rc.1 --focus macos,cancel --history docs/qa/cycles/ --json docs/qa/cycles/0.1.0-rc.1.json
 
 Needs Python 3.9+ and PyYAML (pip install pyyaml).
 """
@@ -59,6 +59,7 @@ def main():
     parser.add_argument("--file", default=str(Path(__file__).with_name("test-cases.yaml")))
     parser.add_argument("--focus", default="", help="comma-separated charter areas that must be covered")
     parser.add_argument("--testers", default="", help="comma-separated roster ids to include (default: all)")
+    parser.add_argument("--priorities", default="P1,P2,P3", help="core priorities to assign, e.g. P1 for a small fix release")
     parser.add_argument("--per-tester", type=int, default=0, help="charters per tester (default from the file)")
     parser.add_argument("--history", default="", help="folder of earlier --json outputs")
     parser.add_argument("--json", default="", help="also write the assignments to this file")
@@ -80,6 +81,7 @@ def main():
         for machine in tester.get("machines", []):
             machines.append((tester, machine))
 
+    priorities = {p.strip().upper() for p in args.priorities.split(",") if p.strip()}
     load = {t["id"]: 0 for t in roster}
     capacity = {t["id"]: float(t.get("capacity", 1.0)) for t in roster}
     problems = []
@@ -88,7 +90,7 @@ def main():
     # 1. Core regression, balanced by estimated minutes.
     core = []
     for case in spec["cases"]:
-        if case.get("status", "active") != "active":
+        if case.get("status", "active") != "active" or case["priority"] not in priorities:
             continue
         run_on = case.get("run_on", ["any"])
         if case.get("owner", "tester") != "tester":
