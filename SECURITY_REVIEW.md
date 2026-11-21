@@ -372,6 +372,13 @@ calls `sane_cancel`, which unblocks well-behaved backends. The CLI's
 watchdog still prints a result and exits 60 s after the timeout. A
 library caller should run `scan` off its UI thread (Paperback does).
 
+Resolved 2026-11-21 (second independent review): a scan now runs on a
+thread of its own and the caller gives up on it 30 s after the timeout or
+a cancel, keeping the pages so far. `cancel()` only sets a flag; the scan
+thread calls `sane_cancel` itself between reads, and the cross-thread call
+is a fallback after 5 s. Listing still runs on the calling thread, and an
+operation waits at most 10 s for SANE held by a stuck scan.
+
 ## Open items
 
 18. **Info: cancel before the scan starts.** `scan()` resets the cancel

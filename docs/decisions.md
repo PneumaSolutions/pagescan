@@ -16,6 +16,8 @@ Dated decisions, with who made them. Newest last.
 
 - 2026-11-21 Quin Gillespie (code review), relayed by Mike: `scan_with_pages` streams. Pages handed to the callback are passed by value and not kept in `ScanOutcome::pages`, and only undelivered pages count toward `MAXIMUM_SCAN_BYTES`. `ScanOutcome` gains `delivered`.
 
+- 2026-11-21 Nova (second independent review): on Windows and Linux the driver runs on a thread of its own, and the caller gives up on it 30 s after the timeout or a cancel, keeping the pages so far, so the library's timeout holds even when a driver hangs. Linux `cancel()` only sets a flag (the scan thread calls `sane_cancel`; a cross-thread call is the fallback after 5 s). On Windows a streaming scan makes the driver wait once two decoded pages are waiting. SANE's "ADF Back" is not a page source. macOS keeps scanning on the main thread, since ImageCaptureCore calls back only there; `ScanOptions::app_events` lets a GUI app keep responding.
+
 ## Open
 
 - The macOS backend has never run on real hardware. That's QA's top item.

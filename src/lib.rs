@@ -270,11 +270,15 @@ pub fn scan(options: &ScanOptions, progress: impl FnMut(Progress)) -> ScanOutcom
 /// Scan pages, streaming them: each page is handed to `on_page`, by value,
 /// as soon as it is decoded, and is not kept. `on_page` gets the page's
 /// 1-based position and the page, already normalized to the requested color
-/// mode; it is called on the calling thread, right after the matching
-/// [`Progress::PageDone`]. The returned [`ScanOutcome`] has no `pages` (its
-/// [`ScanOutcome::delivered`] counts them) and only says how the scan ended,
-/// so a long feeder run holds one page at a time, and
-/// [`MAXIMUM_SCAN_BYTES`] counts only pages not yet handed over.
+/// mode; it is called on the calling thread, in page order, after the
+/// matching [`Progress::PageDone`] (on Windows a page decoded while the
+/// caller was busy can be handed over right after the previous page's
+/// `PageDone`, before its own). The returned [`ScanOutcome`] has no `pages`
+/// (its [`ScanOutcome::delivered`] counts them) and only says how the scan
+/// ended, and [`MAXIMUM_SCAN_BYTES`] counts only pages not yet handed over.
+/// A long feeder run holds one page at a time on Linux and macOS; on Windows
+/// the driver waits once two decoded pages are waiting for `on_page`, so a
+/// slow `on_page` slows the scanner instead of filling memory.
 ///
 /// On macOS a page is delivered once ImageCaptureCore has written its file;
 /// a page that fails to decode ends the scan with an error, as in [`scan`].
@@ -347,7 +351,11 @@ pub fn stuck_driver_threads() -> usize {
 }
 
 /// Ask a running [`scan`] to stop. Pages finished so far are kept.
-/// Safe to call from any thread.
+/// Safe to call from any thread. It reaches only a scan that is already
+/// running: a scan started afterwards clears it (on Linux, once it holds
+/// SANE), so a caller that may cancel just as a scan starts should call it
+/// again once the scan reports progress. A driver that ignores it is given
+/// up on, as described under [`ScanOptions::timeout`].
 pub fn cancel() {
     #[cfg(windows)]
     wia::cancel();

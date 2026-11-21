@@ -22,7 +22,8 @@ First public release.
 - `scan_with_pages`: streams a scan. Each page is handed to a callback, by
   value, as soon as it is decoded, and is not kept, so a long feeder run
   holds one page at a time and the 4 GB memory cap counts only pages not yet
-  handed over. `ScanOutcome::delivered` counts the pages handed over, and
+  handed over (on Windows the driver waits once two decoded pages are
+  waiting, so it can be up to three). `ScanOutcome::delivered` counts the pages handed over, and
   `ScanOutcome::page_count()` counts all of them. Added for Paperback's
   "announce each page" flow. The CLI is unchanged.
 - Linux backend using SANE, loaded at run time with `libloading` (no
@@ -41,6 +42,26 @@ First public release.
 
 ### Fixed
 
+- Linux: two-sided scanning on Fujitsu, Canon DR, epjitsu and kvs backends
+  chose "ADF Back" and scanned only the backs. A back or rear source alone
+  is no longer a page source; the two-sided source is found by "duplex" or
+  "both".
+- The timeout and cancel now work when a driver stops responding. On
+  Windows and Linux the driver runs on a thread of its own, and 30 seconds
+  after the timeout or a cancel `scan` returns the pages it has and leaves
+  that thread (counted by `stuck_driver_threads`). Before, a driver blocked
+  in `Download`, `idtGetData`, `sane_start` or `sane_read` held the caller
+  for good.
+- Linux: `cancel()` no longer calls `sane_cancel` from the caller's thread
+  while the scan may be inside `sane_read`, which many backends are not
+  written for. The scan thread cancels itself between reads; the
+  cross-thread call is only a fallback after 5 seconds.
+- Windows: a streaming scan whose callback was slower than the scanner let
+  decoded pages pile up toward the 4 GB cap. The driver now waits once two
+  are waiting.
+- Windows: a panic inside a WIA callback (for example, a decoder bug on bad
+  driver data) becomes an error instead of aborting the host process.
+
 - `pagescan list` could hang for minutes on Windows when a scanner's driver
   never answered. Seen with an HP Color LaserJet Pro MFP 3301, which
   Windows sometimes lists a second time through HP's own WIA driver;
@@ -53,6 +74,12 @@ First public release.
   WIA driver is listed once (matched by Plug and Play container ID, or by
   identical name when that is unknown; only when one of them is eSCL). The
   one that answered is kept, and eSCL if both did.
+
+### Added later
+
+- `ScanOptions::app_events` (macOS): dispatch the app's AppKit events while
+  a scan waits, so a GUI app scanning from its main thread stays responsive
+  and can cancel.
 
 ### Security
 
@@ -68,6 +95,8 @@ Changes from the pre-release security review (see SECURITY_REVIEW.md):
   files inside it are decoded.
 - Huge `--timeout` values, non-UTF-8 arguments and closed stdout/stderr no
   longer panic. A watchdog prints a result if the driver hangs.
+- Linux: numeric SANE options are used only if they are INT or FIXED with a
+  size the buffer holds.
 - Release workflow: actions pinned to commit SHAs, write permission only for
   the job that creates the release. cargo-deny runs in CI.
 
