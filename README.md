@@ -204,6 +204,10 @@ driver waits once two decoded pages are waiting for the callback, so a slow
 callback slows the scanner instead of filling memory. `pagescan::cancel()`
 stops a running scan from any thread.
 
+The timeout is an inactivity timeout: a scan times out when the driver has
+delivered nothing for `timeout`, not when the whole run has lasted that
+long. Time spent in your `on_page` callback does not count.
+
 Timeouts and hung drivers: on Windows and Linux the driver runs on a thread
 of its own. If it has not stopped 30 seconds after the timeout or a cancel,
 `scan` returns the pages it has with an error, and leaves that thread
@@ -213,10 +217,15 @@ saying an earlier scan is still waiting for the driver.
 
 Threading: on Windows the library runs each operation on its own thread
 with its own COM apartment, so you can call it from any thread. On macOS,
-call `list_scanners` and `scan` **from the main thread**. ImageCaptureCore
-delivers its callbacks there, with no way to choose another thread, and
-the library runs the main run loop while it waits. Calling them from
-another thread returns an error. Running the run loop does not dispatch a
+call `scan` **from the main thread**. ImageCaptureCore delivers its
+callbacks there, with no way to choose another thread, and the library runs
+the main run loop while it waits. Calling `scan` from another thread
+returns an error. `list_scanners` may be called from any thread: off the
+main thread it posts the work to the main thread and waits, so the main
+thread must be running its run loop (any AppKit app does). If the main
+thread never takes the job (for example, it is blocked waiting for your
+call), `list_scanners` fails after 20 seconds with an error rather than
+deadlocking; never block the main thread on `list_scanners`. Running the run loop does not dispatch a
 GUI app's window events, so a GUI app should set `ScanOptions::app_events`:
 pending AppKit events are then dispatched while the scan waits, so the app
 responds and its Stop button can call `cancel()` (its handlers must not

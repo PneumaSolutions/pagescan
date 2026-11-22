@@ -191,6 +191,7 @@ impl IWiaDataCallback_Impl for Callback_Impl {
             // S_FALSE asks WIA to stop the transfer.
             return Err(Error::from_hresult(HRESULT(1)));
         }
+        state.activity.touch();
         if message as u32 == IT_MSG_STATUS {
             let _ = state
                 .progress
@@ -328,7 +329,15 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
                 return Err(e);
             }
         };
-        let page = decode_bmp(&bytes)?;
+        // A transfer stopped by the callback (S_FALSE) comes back as success
+        // with a half-written file: report why it stopped, not a bad page.
+        let page = match decode_bmp(&bytes) {
+            Ok(page) => page,
+            Err(e) => {
+                let state = state.lock().map_err(|e| error(e.to_string()))?;
+                return Err(stopped(&state).unwrap_or(e));
+            }
+        };
         drop(bytes);
         add_page(&mut *state.lock().map_err(|e| error(e.to_string()))?, page)?;
         if !feeder {

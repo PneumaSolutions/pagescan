@@ -16,6 +16,7 @@ use crate::{
     ColorMode, Device, MAXIMUM_PAGES, Progress, ScanError, ScanOptions, ScanOutcome, Source,
     SourceKind,
     common::{
+        activity::Activity,
         delivery::{OnPage, Pages},
         worker::{self, Action, Link, Watchdog},
     },
@@ -89,7 +90,7 @@ fn lock_within(
             }
             Err(TryLockError::WouldBlock) => {
                 return Err(ScanError::new(
-                    "An earlier scan is still waiting for the scanner driver. Try again in a moment; if this keeps happening, restart the program.",
+                    "An earlier scan or scanner search is still waiting for the scanner driver. Try again in a moment; if this keeps happening, restart the program.",
                 ));
             }
         }
@@ -142,7 +143,7 @@ impl<'a> Handle<'a> {
         let status = unsafe { (api.open)(name.as_ptr(), &mut raw) };
         if status != ffi::STATUS_GOOD || raw.is_null() {
             return Err(ScanError::new(if status == ffi::STATUS_INVAL {
-                "The scanner was not found. Run \"pagescan list\" to see device IDs.".into()
+                crate::NOT_FOUND.into()
             } else {
                 ffi::explain(status)
             }));
@@ -465,19 +466,20 @@ pub fn scan(
     mut progress: impl FnMut(Progress),
     on_page: Option<OnPage<'_>>,
 ) -> ScanOutcome {
-    let mut pages = Pages::new(on_page);
-    let deadline = crate::deadline(options.timeout);
+    let activity = Activity::new(options.timeout);
+    let mut pages = Pages::new(on_page).with_activity(activity.clone());
     // One message in flight: the scan thread waits while the caller is busy
     // with a page, so a slow caller holds one page, not a growing queue.
     let (sender, receiver) = mpsc::sync_channel(1);
     let link = Link::default();
     let thread_options = options.clone();
+    let thread_activity = activity.clone();
     let guard = link.worker_guard();
     let spawned = std::thread::Builder::new()
         .name("pagescan-sane".into())
         .spawn(move || {
             let _guard = guard;
-            let result = scan_thread(&thread_options, deadline, &sender);
+            let result = scan_thread(&thread_options, &thread_activity, &sender);
             let _ = sender.send(Message::Done(result));
         });
     let result = match spawned {
@@ -485,7 +487,7 @@ pub fn scan(
             "Could not start the scan thread: {e}"
         ))),
         Ok(thread) => {
-            let (result, finished) = wait(&receiver, deadline, &mut pages, &mut progress);
+            let (result, finished) = wait(&receiver, &activity, &mut pages, &mut progress);
             drop(receiver);
             if finished {
                 let _ = thread.join();
@@ -512,16 +514,22 @@ pub fn scan(
 /// gives up on it. Returns how the scan ended and whether the thread did.
 fn wait(
     receiver: &mpsc::Receiver<Message>,
-    deadline: Instant,
+    activity: &Activity,
     pages: &mut Pages<'_>,
     progress: &mut impl FnMut(Progress),
 ) -> (Result<(), ScanError>, bool) {
-    let mut watchdog = Watchdog::new(deadline);
+    let mut watchdog = Watchdog::new(activity.clone());
     let mut started = false;
     loop {
         match receiver.recv_timeout(Duration::from_millis(100)) {
-            Ok(Message::Started) => started = true,
-            Ok(Message::Percent(percent)) => progress(Progress::Percent(percent)),
+            Ok(Message::Started) => {
+                started = true;
+                activity.touch();
+            }
+            Ok(Message::Percent(percent)) => {
+                activity.touch();
+                progress(Progress::Percent(percent));
+            }
             Ok(Message::Page(page)) => {
                 if let Err(e) = pages.accept(page, |n| progress(Progress::PageDone(n))) {
                     // Stop the scan thread at its next read.
@@ -543,7 +551,7 @@ fn wait(
         let cancelled = started && CANCELLED.load(Ordering::Acquire);
         match watchdog.check(Instant::now(), cancelled) {
             Action::Wait => {}
-            Action::Nudge => cancel_from_outside(),
+            Action::Nudge => nudge_in_background(cancel_from_outside),
             Action::Abandon => {
                 crate::debug("the scan thread did not stop; leaving it");
                 return (Err(ScanError::new(watchdog.reason(cancelled))), false);
@@ -566,10 +574,22 @@ fn finish_soon(receiver: &mpsc::Receiver<Message>) -> bool {
     false
 }
 
-fn stop_reason(deadline: Instant) -> Option<ScanError> {
+/// Run the nudge on a short-lived thread of its own: a backend whose
+/// `sane_cancel` blocks (I/O to a dead device) must not hold the caller, or
+/// the watchdog's give-up after [`worker::ABANDON_AFTER`] would never run.
+fn nudge_in_background(nudge: impl FnOnce() + Send + 'static) {
+    if let Err(e) = std::thread::Builder::new()
+        .name("pagescan-sane-nudge".into())
+        .spawn(nudge)
+    {
+        crate::debug(&format!("could not start the cancel nudge: {e}"));
+    }
+}
+
+fn stop_reason(activity: &Activity) -> Option<ScanError> {
     if CANCELLED.load(Ordering::Acquire) {
         Some(ScanError::new("The scan was cancelled."))
-    } else if Instant::now() >= deadline {
+    } else if activity.expired(Instant::now()) {
         Some(ScanError::new("The scan timed out."))
     } else {
         None
@@ -580,7 +600,7 @@ fn stop_reason(deadline: Instant) -> Option<ScanError> {
 /// calling thread. Stops when the caller stops listening.
 fn scan_thread(
     options: &ScanOptions,
-    deadline: Instant,
+    activity: &Activity,
     sender: &mpsc::SyncSender<Message>,
 ) -> Result<(), ScanError> {
     let gone = || ScanError::new("The scan was stopped.");
@@ -594,7 +614,7 @@ fn scan_thread(
     let names = source_names(&handle);
     let feeder = configure(&handle, options, &names)?;
     *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.raw as usize);
-    if let Some(reason) = stop_reason(deadline) {
+    if let Some(reason) = stop_reason(activity) {
         return Err(reason);
     }
     let mut count = 0;
@@ -602,21 +622,21 @@ fn scan_thread(
         // SAFETY: the handle is open.
         let status = unsafe { (api.start)(handle.raw) };
         match status {
-            ffi::STATUS_GOOD => {}
+            ffi::STATUS_GOOD => activity.touch(),
             // A feeder that runs out after some pages has finished normally.
             ffi::STATUS_NO_DOCS if feeder && count > 0 => return Ok(()),
             ffi::STATUS_CANCELLED => {
                 return Err(
-                    stop_reason(deadline).unwrap_or_else(|| ScanError::new(ffi::explain(status)))
+                    stop_reason(activity).unwrap_or_else(|| ScanError::new(ffi::explain(status)))
                 );
             }
             _ => {
                 return Err(
-                    stop_reason(deadline).unwrap_or_else(|| ScanError::new(ffi::explain(status)))
+                    stop_reason(activity).unwrap_or_else(|| ScanError::new(ffi::explain(status)))
                 );
             }
         }
-        let page = read_page(&handle, deadline, &mut |event| {
+        let page = read_page(&handle, activity, &mut |event| {
             if let Progress::Percent(percent) = event {
                 // Dropped rather than waited for if the caller is busy.
                 let _ = sender.try_send(Message::Percent(percent));
@@ -624,6 +644,8 @@ fn scan_thread(
         })?;
         let page = output::normalize(page, options.color);
         sender.send(Message::Page(page)).map_err(|_| gone())?;
+        // The caller may have been busy with the page for a long time.
+        activity.touch();
         count += 1;
         if !feeder {
             return Ok(());
@@ -633,7 +655,7 @@ fn scan_thread(
                 "The scan reached {MAXIMUM_PAGES} pages."
             )));
         }
-        if let Some(reason) = stop_reason(deadline) {
+        if let Some(reason) = stop_reason(activity) {
             return Err(reason);
         }
     }
@@ -642,7 +664,7 @@ fn scan_thread(
 /// Read one page (one frame) after a successful `sane_start`.
 fn read_page(
     handle: &Handle,
-    deadline: Instant,
+    activity: &Activity,
     progress: &mut impl FnMut(Progress),
 ) -> Result<DynamicImage, ScanError> {
     let parameters = handle.parameters()?;
@@ -673,6 +695,9 @@ fn read_page(
                     ));
                 }
                 data.extend_from_slice(&buffer[..length]);
+                if length > 0 {
+                    activity.touch();
+                }
                 if limit > 0 && layout.lines.is_some() {
                     let percent = (data.len() as u64 * 100 / limit) as i32;
                     if percent != last_percent {
@@ -684,12 +709,12 @@ fn read_page(
             ffi::STATUS_EOF => break,
             ffi::STATUS_CANCELLED => {
                 return Err(
-                    stop_reason(deadline).unwrap_or_else(|| ScanError::new(ffi::explain(status)))
+                    stop_reason(activity).unwrap_or_else(|| ScanError::new(ffi::explain(status)))
                 );
             }
             _ => return Err(ScanError::new(ffi::explain(status))),
         }
-        if let Some(reason) = stop_reason(deadline) {
+        if let Some(reason) = stop_reason(activity) {
             return Err(reason);
         }
     }
@@ -714,32 +739,74 @@ fn configure(handle: &Handle, options: &ScanOptions, names: &[String]) -> Result
     Ok(chosen.kind == SourceKind::Feeder)
 }
 
+/// The scan modes to try for `color`, best first: exact names, then names
+/// containing the color's key word. Dithered, halftone and 1-bit modes are
+/// never candidates for gray: Brother's "Gray[Error Diffusion]" is black and
+/// white, and OCR reads it badly.
+fn mode_candidates(modes: &[String], color: ColorMode) -> Vec<String> {
+    let (exact, key): (&[&str], &str) = match color {
+        ColorMode::Color => (&["color", "colour", "24bit color", "rgb"], "colo"),
+        ColorMode::Gray => (
+            &[
+                "gray",
+                "grayscale",
+                "grey",
+                "greyscale",
+                "8bit gray",
+                "true gray",
+                "true grey",
+            ],
+            "gr",
+        ),
+    };
+    let lower = |s: &String| s.to_lowercase();
+    let unwanted = |s: &String| {
+        let s = lower(s);
+        color == ColorMode::Gray
+            && [
+                "diffusion",
+                "halftone",
+                "dither",
+                "lineart",
+                "black",
+                "binary",
+            ]
+            .iter()
+            .any(|bad| s.contains(bad))
+    };
+    let mut found: Vec<String> = modes
+        .iter()
+        .filter(|s| exact.contains(&lower(s).as_str()))
+        .cloned()
+        .collect();
+    for mode in modes {
+        if lower(mode).contains(key) && !unwanted(mode) && !found.contains(mode) {
+            found.push(mode.clone());
+        }
+    }
+    found
+}
+
 fn set_mode(handle: &Handle, color: ColorMode) {
     let Some((_, info)) = handle.find("mode") else {
         return;
     };
-    let wanted: &[&str] = match color {
-        ColorMode::Color => &["color", "colour", "24bit color", "rgb"],
-        ColorMode::Gray => &["gray", "grayscale", "grey", "greyscale", "8bit gray"],
-    };
-    let value = info
-        .strings
-        .iter()
-        .find(|s| wanted.contains(&s.to_lowercase().as_str()))
-        .or_else(|| {
-            let key = if color == ColorMode::Color {
-                "colo"
-            } else {
-                "gr"
-            };
-            info.strings.iter().find(|s| s.to_lowercase().contains(key))
-        });
     // Pages are converted to the requested mode afterwards anyway, so a
     // scanner without a matching mode still works.
-    if let Some(value) = value
-        && let Err(e) = handle.set_string("mode", value)
-    {
-        crate::debug(&format!("could not set mode {value}: {e}"));
+    for value in mode_candidates(&info.strings, color) {
+        if let Err(e) = handle.set_string("mode", &value) {
+            crate::debug(&format!("could not set mode {value}: {e}"));
+            continue;
+        }
+        // Gray must really be 8 bits deep; a 1-bit mode is dithered.
+        let shallow = color == ColorMode::Gray
+            && handle
+                .parameters()
+                .is_ok_and(|p| p.depth > 0 && p.depth < 8);
+        if !shallow {
+            return;
+        }
+        crate::debug(&format!("mode {value} is not 8-bit gray; trying another"));
     }
 }
 

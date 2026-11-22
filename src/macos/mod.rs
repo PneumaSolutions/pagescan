@@ -21,7 +21,11 @@
 use crate::{
     ColorMode, Device, MAXIMUM_PAGES, Progress, ScanError, ScanOptions, ScanOutcome, Source,
     SourceChoice, SourceKind,
-    common::delivery::{OnPage, Pages},
+    common::{
+        activity::Activity,
+        delivery::{OnPage, Pages},
+        main_hop,
+    },
     decode, output,
 };
 use image::DynamicImage;
@@ -49,6 +53,56 @@ use std::{
 };
 
 static CANCELLED: AtomicBool = AtomicBool::new(false);
+/// Set while a scan or a scanner search is using ImageCaptureCore. The main
+/// run loop also services work posted from other threads, so without this a
+/// search posted from a worker thread could start in the middle of a scan.
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+struct Busy;
+impl Busy {
+    fn start() -> Result<Self, ScanError> {
+        if BUSY.swap(true, Ordering::AcqRel) {
+            return Err(ScanError::new(
+                "Another scan or scanner search is already running.",
+            ));
+        }
+        Ok(Self)
+    }
+}
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BUSY.store(false, Ordering::Release);
+    }
+}
+
+/// How long the main thread has to begin a search posted from another thread.
+const MAIN_THREAD_START: Duration = Duration::from_secs(20);
+
+unsafe extern "C" {
+    /// libdispatch's main queue (`dispatch_get_main_queue()` is this, address taken).
+    static _dispatch_main_q: std::ffi::c_void;
+    fn dispatch_async_f(
+        queue: *const std::ffi::c_void,
+        context: *mut std::ffi::c_void,
+        work: extern "C" fn(*mut std::ffi::c_void),
+    );
+}
+
+extern "C" fn run_posted_job(context: *mut std::ffi::c_void) {
+    // SAFETY: `context` is the `Box<Job>` leaked by `post_to_main_thread`,
+    // and libdispatch calls this exactly once per block.
+    let job = unsafe { Box::from_raw(context.cast::<main_hop::Job>()) };
+    (*job)();
+}
+
+/// Queue `job` on the main dispatch queue, which the main run loop (the one
+/// this backend pumps, or an app's own) services.
+fn post_to_main_thread(job: main_hop::Job) {
+    let context = Box::into_raw(Box::new(job)).cast::<std::ffi::c_void>();
+    // SAFETY: the main queue lives for the whole process; the context is
+    // freed by `run_posted_job`.
+    unsafe { dispatch_async_f(&raw const _dispatch_main_q, context, run_posted_job) };
+}
 /// Set for the length of a scan whose options ask for app events.
 static APP_EVENTS: AtomicBool = AtomicBool::new(false);
 
@@ -268,7 +322,7 @@ impl Drop for AppEvents {
 
 fn main_thread() -> Result<MainThreadMarker, ScanError> {
     MainThreadMarker::new()
-        .ok_or_else(|| ScanError::new("On macOS, scanning must be started from the main thread."))
+        .ok_or_else(|| ScanError::new("On macOS, scanning must be started from the main thread. (Listing scanners works from any thread.)"))
 }
 
 /// A stable ID for a device: persistent ID, else UUID, else name.
@@ -452,8 +506,25 @@ fn sources_of(delegate: &Delegate, scanner: &ICScannerDevice) -> Result<Vec<Sour
     Ok(sources)
 }
 
+/// List scanners. Any thread may call this: from the main thread it runs
+/// right away; from another thread the work is posted to the main thread,
+/// which must be running its run loop (any AppKit app is). A main thread that
+/// is blocked waiting for this call is not deadlocked: the call fails after
+/// [`MAIN_THREAD_START`] with an error.
 pub fn devices() -> Result<Vec<Device>, ScanError> {
+    if MainThreadMarker::new().is_some() {
+        return devices_on_main_thread();
+    }
+    main_hop::run_via(
+        post_to_main_thread,
+        MAIN_THREAD_START,
+        devices_on_main_thread,
+    )?
+}
+
+fn devices_on_main_thread() -> Result<Vec<Device>, ScanError> {
     let mtm = main_thread()?;
+    let _busy = Busy::start()?;
     let delegate = Delegate::new(mtm);
     let browser = browse(&delegate, None);
     let scanners = delegate.events().devices.clone();
@@ -619,6 +690,12 @@ fn wanted_unit(
     Ok(want)
 }
 
+/// Ask the scanner to stop and give it [`CANCEL_GRACE`] to say it has.
+fn stop_scanner(delegate: &Delegate, scanner: &ICScannerDevice) {
+    unsafe { scanner.cancelScan() };
+    delegate.pump(CANCEL_GRACE, |e| e.completed.is_some());
+}
+
 /// Scan into `folder`, reporting progress. Returns once the scanner reports
 /// completion, or with an error.
 fn run_scan(
@@ -626,7 +703,7 @@ fn run_scan(
     scanner: &ICScannerDevice,
     options: &ScanOptions,
     folder: &Path,
-    deadline: Instant,
+    activity: &Activity,
     progress: &mut impl FnMut(Progress),
     mut page_ready: impl FnMut(&Path, &mut dyn FnMut(usize)) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -653,12 +730,14 @@ fn run_scan(
     unsafe { scanner.requestScan() };
     let mut last_percent = -1;
     let mut reported_pages = 0;
+    let mut seen_files = 0;
     let mut stop: Option<(String, Instant)> = None;
     loop {
         run_briefly();
         let percent = unsafe { unit.scanProgressPercentDone() }.clamp(0.0, 100.0) as i32;
         if percent != last_percent {
             last_percent = percent;
+            activity.touch();
             progress(Progress::Percent(percent));
         }
         let (files, completed, device_error) = {
@@ -670,10 +749,20 @@ fn run_scan(
             )
         };
         let pages = files.len();
+        if pages != seen_files {
+            seen_files = pages;
+            activity.touch();
+        }
         while reported_pages < pages.min(MAXIMUM_PAGES) {
-            page_ready(&files[reported_pages], &mut |n| {
+            if let Err(e) = page_ready(&files[reported_pages], &mut |n| {
                 progress(Progress::PageDone(n))
-            })?;
+            }) {
+                // A bad page ends the scan, but the scanner must be told to
+                // stop too, or a feeder keeps pulling paper through a closed
+                // session.
+                stop_scanner(delegate, scanner);
+                return Err(e);
+            }
             reported_pages += 1;
         }
         if let Some(completed) = completed {
@@ -690,7 +779,7 @@ fn run_scan(
             None => {
                 let reason = if CANCELLED.load(Ordering::Acquire) {
                     Some("The scan was cancelled.")
-                } else if Instant::now() >= deadline {
+                } else if activity.expired(Instant::now()) {
                     Some("The scan timed out.")
                 } else if pages >= MAXIMUM_PAGES {
                     Some("The scan reached the page limit.")
@@ -724,9 +813,13 @@ pub fn scan(
         Ok(mtm) => mtm,
         Err(e) => return fail(e.message),
     };
+    let _busy = match Busy::start() {
+        Ok(busy) => busy,
+        Err(e) => return fail(e.message),
+    };
     CANCELLED.store(false, Ordering::Release);
     let _app_events = AppEvents::start(options.app_events);
-    let deadline = crate::deadline(options.timeout);
+    let activity = Activity::new(options.timeout);
     let delegate = Delegate::new(mtm);
     let browser = browse(&delegate, Some(&options.device));
     let scanner = delegate
@@ -740,7 +833,7 @@ pub fn scan(
         scanners: scanner.as_slice(),
     };
     let Some(scanner) = scanner.as_ref() else {
-        return fail("The scanner was not found. Run \"pagescan list\" to see device IDs.".into());
+        return fail(crate::NOT_FOUND.into());
     };
     let folder = match temp_folder() {
         Ok(folder) => folder,
@@ -748,7 +841,7 @@ pub fn scan(
     };
     // Each page is decoded as soon as its file arrives, so `on_page` sees it
     // while a feeder is still running.
-    let mut pages = Pages::new(on_page);
+    let mut pages = Pages::new(on_page).with_activity(activity.clone());
     let decode_failed = Cell::new(false);
     let decode_into =
         |file: &Path, pages: &mut Pages<'_>, done: &mut dyn FnMut(usize)| -> Result<(), String> {
@@ -763,7 +856,7 @@ pub fn scan(
             scanner,
             options,
             folder.path(),
-            deadline,
+            &activity,
             &mut progress,
             |file, done| decode_into(file, &mut pages, done),
         )

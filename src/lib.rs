@@ -10,8 +10,12 @@
 //! macOS uses ImageCaptureCore (`src/macos`); it is not yet tested on scanner
 //! hardware. Linux uses SANE (`src/linux`), loaded at run time, so there is
 //! no build-time dependency on it; when it is not installed, calls fail with
-//! [`ErrorKind::SaneMissing`]. On macOS, call [`list_scanners`] and [`scan`] from the main
-//! thread: they pump the main run loop while waiting for the scanner.
+//! [`ErrorKind::SaneMissing`]. On macOS, call [`scan`] from the main thread: it pumps the main
+//! run loop while waiting for the scanner. [`list_scanners`] may be called
+//! from any thread: off the main thread it posts the work to the main thread
+//! (which must be running its run loop, as any AppKit app does) and waits; if
+//! the main thread never takes it, for example because it is blocked waiting
+//! for the caller, the call fails after 20 seconds instead of deadlocking.
 //! On other platforms they return an error, but the image, PDF and output
 //! helpers (`src/common`) work everywhere.
 use serde::{Deserialize, Serialize};
@@ -52,14 +56,11 @@ pub(crate) fn debug(message: &str) {
     }
 }
 
-/// The deadline for a scan that starts now. A huge timeout cannot overflow.
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-pub(crate) fn deadline(timeout: Duration) -> std::time::Instant {
-    let now = std::time::Instant::now();
-    now.checked_add(timeout)
-        .or_else(|| now.checked_add(Duration::from_secs(365 * 86_400)))
-        .unwrap_or(now)
-}
+/// The message when a saved device ID no longer matches a scanner. Device IDs
+/// can change (a USB bus address after a replug, a network address), so it
+/// says to look again; it does not name the CLI, which library callers lack.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) const NOT_FOUND: &str = "The scanner was not found. Check that it is switched on and connected, then look for scanners again: its ID may have changed.";
 
 /// A scanner.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -120,7 +121,11 @@ pub struct ScanOptions {
     pub color: ColorMode,
     /// Scan both sides (feeder only).
     pub duplex: bool,
-    /// Give up after this long. On Windows and Linux this holds even when the
+    /// An inactivity timeout: give up when the driver has delivered nothing
+    /// (page data, a progress event, a page) for this long. Time since the
+    /// scan started does not matter, and neither does time spent in the
+    /// caller's own page callback, so a long feeder run that keeps going is
+    /// never cut off. On Windows and Linux this holds even when the
     /// driver stops responding: the scan returns the pages it has about 30
     /// seconds after the timeout (or after [`cancel`]) and leaves the
     /// driver's thread behind (see [`stuck_driver_threads`]). On macOS the

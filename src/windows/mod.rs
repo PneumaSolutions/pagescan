@@ -10,6 +10,7 @@ use crate::{
     ColorMode, Device, MAXIMUM_PAGE_BYTES, MAXIMUM_PAGES, Progress, ScanError, ScanOptions,
     ScanOutcome, Source, SourceChoice, SourceKind,
     common::{
+        activity::Activity,
         delivery::{OnPage, Pages},
         listing,
         worker::{Action, Link, Watchdog},
@@ -37,12 +38,27 @@ use windows::{
     core::{BSTR, Error, GUID, HRESULT, Interface, Result, implement},
 };
 
-static CANCELLED: AtomicBool = AtomicBool::new(false);
+/// The stop flag of the scan most recently started. Each scan has a flag of
+/// its own (in its [`CaptureState`]), so a driver thread the caller gave up
+/// on stays stopped when a new scan starts, instead of waking up to find the
+/// flag cleared and carrying on.
+static CURRENT: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+/// A new scan's stop flag, which [`cancel`] now reaches. Earlier scans'
+/// flags are left as they are.
+fn begin_scan() -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(flag.clone());
+    flag
+}
 
 pub(crate) use crate::debug;
 
+/// Stops the current scan only.
 pub fn cancel() {
-    CANCELLED.store(true, Ordering::Release);
+    if let Some(flag) = &*CURRENT.lock().unwrap_or_else(|e| e.into_inner()) {
+        flag.store(true, Ordering::Release);
+    }
 }
 
 pub(crate) fn error(message: impl AsRef<str>) -> Error {
@@ -470,7 +486,11 @@ pub(crate) struct CaptureState {
     /// COM thread, so the message in the returned error does not reach the
     /// caller of `Download`; keep it here instead.
     failure: Option<String>,
-    pub(crate) deadline: Instant,
+    /// The timeout clock: the scan times out when the driver has been quiet
+    /// for the whole timeout.
+    pub(crate) activity: Activity,
+    /// This scan's own stop flag (see [`CURRENT`]).
+    pub(crate) stop: Arc<AtomicBool>,
     pub(crate) color: ColorMode,
     pub(crate) progress: mpsc::Sender<Progress>,
     /// Pages go to a streaming caller, so the driver waits while more than
@@ -496,6 +516,9 @@ pub(crate) fn wait_for_room(state: &Mutex<CaptureState>) {
             {
                 return;
             }
+            // The driver is idle because the caller is busy: that is not
+            // the driver going quiet.
+            state.activity.touch();
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -509,6 +532,16 @@ fn guarded<T>(body: impl FnOnce() -> Result<T>) -> Result<T> {
 }
 
 impl CaptureState {
+    /// Whether the driver has written part of a page that is not finished.
+    /// A stream it asked for and never wrote to is not a page: some feeder
+    /// drivers ask for the next sheet's stream before they know the tray is
+    /// empty.
+    pub(crate) fn has_partial_page(&self) -> bool {
+        self.stream
+            .as_ref()
+            .is_some_and(|buffer| buffer.lock().map_or(true, |b| !b.get_ref().is_empty()))
+    }
+
     /// Pages captured so far, held or handed over.
     pub(crate) fn total(&self) -> usize {
         self.taken + self.pages.len()
@@ -541,15 +574,19 @@ fn finish_page(state: &mut CaptureState) -> Result<()> {
     };
     let page = {
         let buffer = buffer.lock().map_err(io_error)?;
+        if buffer.get_ref().is_empty() {
+            // Nothing was written: not a page.
+            return Ok(());
+        }
         decode_bmp(buffer.get_ref())?
     };
     add_page(state, page)
 }
 
 pub(crate) fn stopped(state: &CaptureState) -> Option<Error> {
-    if CANCELLED.load(Ordering::Acquire) {
+    if state.stop.load(Ordering::Acquire) {
         Some(error("The scan was cancelled."))
-    } else if Instant::now() >= state.deadline {
+    } else if state.activity.expired(Instant::now()) {
         Some(error("The scan timed out."))
     } else {
         None
@@ -586,6 +623,7 @@ impl Callback_Impl {
         if let Some(e) = stopped(&state) {
             return Err(remember(&mut state, e));
         }
+        state.activity.touch();
         // The driver's own error: reported through Download's result.
         p.hrErrorStatus.ok()?;
         if p.ulTransferredBytes > MAXIMUM_PAGE_BYTES {
@@ -613,7 +651,7 @@ impl Callback_Impl {
         let mut state = self.state.lock().map_err(io_error)?;
         let refusal = if let Some(e) = stopped(&state) {
             Some(e)
-        } else if state.stream.is_some() {
+        } else if state.has_partial_page() {
             Some(error(
                 "The driver requested another page before completing the current page.",
             ))
@@ -625,6 +663,7 @@ impl Callback_Impl {
         if let Some(e) = refusal {
             return Err(remember(&mut state, e));
         }
+        state.activity.touch();
         let (stream, buffer) = stream::create();
         state.stream = Some(buffer);
         Ok(stream)
@@ -714,16 +753,17 @@ pub fn scan(
     mut progress: impl FnMut(Progress),
     on_page: Option<OnPage<'_>>,
 ) -> ScanOutcome {
-    let mut delivery = Pages::new(on_page);
-    CANCELLED.store(false, Ordering::Release);
+    let activity = Activity::new(options.timeout);
+    let mut delivery = Pages::new(on_page).with_activity(activity.clone());
+    let stop = begin_scan();
     let (sender, receiver) = mpsc::channel();
-    let deadline = crate::deadline(options.timeout);
     let state = Arc::new(Mutex::new(CaptureState {
         pages: vec![],
         taken: 0,
         stream: None,
         failure: None,
-        deadline,
+        activity: activity.clone(),
+        stop: stop.clone(),
         color: options.color,
         progress: sender,
         streaming: delivery.is_streaming(),
@@ -762,14 +802,17 @@ pub fn scan(
     let result = match worker {
         Err(e) => Err(error(format!("Could not start the scan thread: {e}"))),
         Ok(worker) => {
-            let mut watchdog = Watchdog::new(deadline);
+            let mut watchdog = Watchdog::new(activity.clone());
             while !worker.is_finished() {
                 if let Ok(event) = receiver.recv_timeout(std::time::Duration::from_millis(100)) {
                     handle(event);
                 }
-                let cancelled = CANCELLED.load(Ordering::Acquire);
+                let cancelled = stop.load(Ordering::Acquire);
                 if watchdog.check(Instant::now(), cancelled) == Action::Abandon {
                     debug("the scanner driver did not stop; leaving its thread");
+                    // Keep it stopped for good: a scan started later has a
+                    // flag of its own and cannot wake this one.
+                    stop.store(true, Ordering::Release);
                     link.abandon();
                     abandoned = Some(watchdog.reason(cancelled));
                     break;
@@ -795,7 +838,7 @@ pub fn scan(
         (
             std::mem::take(&mut state.pages),
             first,
-            state.stream.is_some(),
+            state.has_partial_page(),
             state.failure.take(),
         )
     };
@@ -901,7 +944,8 @@ mod tests {
             taken: 3,
             stream: None,
             failure: None,
-            deadline: Instant::now() + Duration::from_secs(5),
+            activity: Activity::new(Duration::from_secs(5)),
+            stop: Arc::default(),
             color: ColorMode::Gray,
             progress: sender,
             streaming: false,
@@ -920,7 +964,8 @@ mod tests {
             taken: 0,
             stream: None,
             failure: None,
-            deadline: Instant::now() + Duration::from_secs(5),
+            activity: Activity::new(Duration::from_secs(5)),
+            stop: Arc::default(),
             color: ColorMode::Gray,
             progress: sender,
             streaming: false,
@@ -983,14 +1028,19 @@ mod tests {
         assert_eq!(done, vec![1, 2]);
     }
 
-    fn waiting_state(pages: usize, streaming: bool, deadline: Instant) -> Arc<Mutex<CaptureState>> {
+    fn waiting_state(
+        pages: usize,
+        streaming: bool,
+        activity: Activity,
+    ) -> Arc<Mutex<CaptureState>> {
         let (sender, _) = mpsc::channel();
         Arc::new(Mutex::new(CaptureState {
             pages: (0..pages).map(|_| DynamicImage::new_luma8(1, 1)).collect(),
             taken: 0,
             stream: None,
             failure: None,
-            deadline,
+            activity,
+            stop: Arc::default(),
             color: ColorMode::Gray,
             progress: sender,
             streaming,
@@ -999,8 +1049,8 @@ mod tests {
 
     #[test]
     fn a_streaming_driver_waits_while_pages_pile_up_until_the_caller_takes_them() {
-        let later = Instant::now() + Duration::from_secs(30);
-        let state = waiting_state(MAXIMUM_WAITING_PAGES, true, later);
+        let later = || Activity::new(Duration::from_secs(30));
+        let state = waiting_state(MAXIMUM_WAITING_PAGES, true, later());
         let taker = {
             let state = state.clone();
             std::thread::spawn(move || {
@@ -1015,9 +1065,9 @@ mod tests {
         // Room already, a plain scan that keeps every page, or a scan that is
         // stopping: no wait.
         let started = Instant::now();
-        wait_for_room(&waiting_state(MAXIMUM_WAITING_PAGES - 1, true, later));
-        wait_for_room(&waiting_state(10, false, later));
-        wait_for_room(&waiting_state(10, true, Instant::now()));
+        wait_for_room(&waiting_state(MAXIMUM_WAITING_PAGES - 1, true, later()));
+        wait_for_room(&waiting_state(10, false, later()));
+        wait_for_room(&waiting_state(10, true, Activity::new(Duration::ZERO)));
         assert!(started.elapsed() < Duration::from_millis(100));
     }
 
@@ -1026,5 +1076,82 @@ mod tests {
         let result: Result<()> = guarded(|| panic!("decoder bug"));
         assert!(result.is_err());
         assert_eq!(guarded(|| Ok(3)).unwrap(), 3);
+    }
+
+    #[test]
+    fn a_driver_kept_waiting_for_the_caller_does_not_time_out() {
+        // The timeout is shorter than the caller's delay, yet the driver
+        // keeps waiting for room: its waiting is not silence.
+        let state = waiting_state(
+            MAXIMUM_WAITING_PAGES,
+            true,
+            Activity::new(Duration::from_millis(300)),
+        );
+        let taker = {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(900));
+                state.lock().unwrap().pages.clear();
+            })
+        };
+        let started = Instant::now();
+        wait_for_room(&state);
+        assert!(started.elapsed() >= Duration::from_millis(800));
+        taker.join().unwrap();
+    }
+
+    #[test]
+    fn a_silent_driver_times_out_but_one_that_calls_back_does_not() {
+        let state = waiting_state(0, false, Activity::new(Duration::from_millis(200)));
+        std::thread::sleep(Duration::from_millis(120));
+        state.lock().unwrap().activity.touch();
+        std::thread::sleep(Duration::from_millis(120));
+        // 240 ms in, but only 120 ms since the driver last called back.
+        assert!(stopped(&state.lock().unwrap()).is_none());
+        std::thread::sleep(Duration::from_millis(150));
+        let reason = stopped(&state.lock().unwrap()).unwrap();
+        assert!(explain(&reason).contains("timed out"));
+    }
+
+    #[test]
+    fn a_new_scan_does_not_wake_one_that_was_given_up_on() {
+        // The abandoned scan's flag is set; starting another scan gives the
+        // new one a flag of its own and leaves the old one alone.
+        let old = begin_scan();
+        let abandoned = waiting_state(0, false, Activity::new(Duration::from_secs(60)));
+        abandoned.lock().unwrap().stop = old.clone();
+        old.store(true, Ordering::Release);
+        let new = begin_scan();
+        assert!(!new.load(Ordering::Acquire));
+        assert!(old.load(Ordering::Acquire));
+        assert!(stopped(&abandoned.lock().unwrap()).is_some());
+        // Cancel reaches the current scan only.
+        let other = begin_scan();
+        cancel();
+        assert!(other.load(Ordering::Acquire));
+        assert!(!new.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_stream_the_driver_asked_for_but_never_wrote_is_not_a_page() {
+        let state = waiting_state(0, false, Activity::new(Duration::from_secs(60)));
+        let callback: IWiaTransferCallback = Callback {
+            state: state.clone(),
+        }
+        .into();
+        let end = WiaTransferParams {
+            lMessage: WIA_TRANSFER_MSG_END_OF_STREAM as i32,
+            ..Default::default()
+        };
+        // The driver asks for the next sheet's stream, then ends the run.
+        let _ = unsafe { callback.GetNextStream(0, &BSTR::new(), &BSTR::new()) }.unwrap();
+        assert!(!state.lock().unwrap().has_partial_page());
+        // A second request is fine: nothing was in progress.
+        let _ = unsafe { callback.GetNextStream(0, &BSTR::new(), &BSTR::new()) }.unwrap();
+        unsafe { callback.TransferCallback(0, &end) }.unwrap();
+        let state = state.lock().unwrap();
+        assert!(state.pages.is_empty());
+        assert!(!state.has_partial_page());
+        assert!(state.failure.is_none());
     }
 }

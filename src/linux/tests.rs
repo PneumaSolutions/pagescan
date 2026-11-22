@@ -163,3 +163,73 @@ fn a_scan_waits_only_so_long_for_one_stuck_in_sane() {
     drop(held);
     assert!(lock_within(&LOCK, wait).is_ok());
 }
+
+fn modes(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn brother_gray_is_true_gray_never_the_dithered_mode() {
+    // Brother brscan backends, in the order they list them.
+    let brother = modes(&[
+        "Black & White",
+        "Gray[Error Diffusion]",
+        "True Gray",
+        "24bit Color",
+        "24bit Color[Fast]",
+    ]);
+    assert_eq!(
+        mode_candidates(&brother, ColorMode::Gray),
+        modes(&["True Gray"])
+    );
+    assert_eq!(
+        mode_candidates(&brother, ColorMode::Color)[0],
+        "24bit Color"
+    );
+    // Only dithered modes: nothing is chosen, and the page is converted.
+    let only_dithered = modes(&["Black & White", "Gray[Error Diffusion]"]);
+    assert!(mode_candidates(&only_dithered, ColorMode::Gray).is_empty());
+}
+
+#[test]
+fn ordinary_backends_still_get_their_usual_modes() {
+    let epson = modes(&["Lineart", "Gray", "Color"]);
+    assert_eq!(mode_candidates(&epson, ColorMode::Gray), modes(&["Gray"]));
+    assert_eq!(mode_candidates(&epson, ColorMode::Color), modes(&["Color"]));
+    let odd = modes(&["Lineart", "Grayscale (8 bit)", "Colour (24 bit)"]);
+    assert_eq!(
+        mode_candidates(&odd, ColorMode::Gray),
+        modes(&["Grayscale (8 bit)"])
+    );
+}
+
+#[test]
+fn a_cancel_nudge_that_blocks_does_not_hold_the_caller() {
+    let (release, gate) = mpsc::channel::<()>();
+    let started = Instant::now();
+    nudge_in_background(move || {
+        let _ = gate.recv();
+    });
+    assert!(started.elapsed() < Duration::from_millis(500));
+    drop(release);
+}
+
+#[test]
+fn a_long_run_that_keeps_delivering_is_not_cut_off_by_the_timeout() {
+    if !enabled() {
+        return;
+    }
+    // 10 sheets, each handled for 400 ms: the run lasts about 4 s, far past
+    // the 1.5 s timeout, but the driver is never silent for that long.
+    let mut options = options(SourceChoice::Feeder);
+    options.timeout = Duration::from_millis(1500);
+    let outcome = crate::scan_with_pages(
+        &options,
+        |_| {},
+        |_, _| {
+            std::thread::sleep(Duration::from_millis(400));
+        },
+    );
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(outcome.delivered, 10);
+}

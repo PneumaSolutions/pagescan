@@ -8,6 +8,7 @@
 //! [`ABANDON_AFTER`] the caller stops waiting, returns the pages it has,
 //! and leaves the thread to finish, or not, on its own. Such threads are
 //! counted by [`crate::stuck_driver_threads`].
+use crate::common::activity::Activity;
 use std::{
     sync::{
         Arc,
@@ -40,23 +41,24 @@ pub(crate) enum Action {
 }
 
 pub(crate) struct Watchdog {
-    deadline: Instant,
+    activity: Activity,
     stopping_since: Option<Instant>,
     nudged: bool,
 }
 
 impl Watchdog {
-    pub(crate) fn new(deadline: Instant) -> Self {
+    pub(crate) fn new(activity: Activity) -> Self {
         Self {
-            deadline,
+            activity,
             stopping_since: None,
             nudged: false,
         }
     }
 
-    /// `cancelled` is whether this scan has been asked to stop.
+    /// The scan times out when its [`Activity`] has been quiet for the whole
+    /// timeout; `cancelled` is whether this scan has been asked to stop.
     pub(crate) fn check(&mut self, now: Instant, cancelled: bool) -> Action {
-        if self.stopping_since.is_none() && (cancelled || now >= self.deadline) {
+        if self.stopping_since.is_none() && (cancelled || self.activity.expired(now)) {
             self.stopping_since = Some(now);
         }
         let Some(since) = self.stopping_since else {
@@ -120,7 +122,7 @@ mod tests {
     #[test]
     fn a_running_scan_is_left_alone_until_cancelled_or_past_its_deadline() {
         let start = Instant::now();
-        let mut dog = Watchdog::new(start + Duration::from_secs(60));
+        let mut dog = Watchdog::new(Activity::starting_at(start, Duration::from_secs(60)));
         assert_eq!(
             dog.check(start + Duration::from_secs(59), false),
             Action::Wait
@@ -149,9 +151,32 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_that_keeps_delivering_is_never_timed_out() {
+        let start = Instant::now();
+        let clock = Activity::starting_at(start, Duration::from_secs(60));
+        let mut dog = Watchdog::new(clock.clone());
+        // Two hours of a feeder run that never goes quiet for a minute.
+        let mut now = start;
+        for _ in 0..240 {
+            now += Duration::from_secs(30);
+            assert_eq!(dog.check(now, false), Action::Wait);
+            clock.touch_at(now);
+        }
+        // Then it goes quiet.
+        assert_eq!(
+            dog.check(now + Duration::from_secs(60), false),
+            Action::Wait
+        );
+        assert_eq!(
+            dog.check(now + Duration::from_secs(60) + NUDGE_AFTER, false),
+            Action::Nudge
+        );
+    }
+
+    #[test]
     fn a_cancel_starts_the_grace_period() {
         let start = Instant::now();
-        let mut dog = Watchdog::new(start + Duration::from_secs(3600));
+        let mut dog = Watchdog::new(Activity::starting_at(start, Duration::from_secs(3600)));
         assert_eq!(dog.check(start, false), Action::Wait);
         let cancel = start + Duration::from_secs(10);
         assert_eq!(dog.check(cancel, true), Action::Wait);

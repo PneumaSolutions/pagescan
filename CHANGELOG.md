@@ -8,6 +8,29 @@ uses [Semantic Versioning](https://semver.org/).
 
 First public release.
 
+### Review 2026-11-22 fixes
+
+- `ScanOptions::timeout` is now an inactivity timeout: a scan times out when
+  the driver has delivered nothing for that long. Time since the start and
+  time spent in the `on_page` callback no longer count (a feeder run that
+  keeps delivering used to be cut off at the timeout). The CLI's `--timeout`
+  and its last-resort watchdog follow the same rule.
+- macOS: `list_scanners` works from any thread; off the main thread it posts
+  the work to the main thread and fails after 20 seconds, instead of
+  deadlocking, if the main thread never takes it. `scan` still needs the main
+  thread. A scan and a search can no longer overlap.
+- macOS: a page that fails to decode now stops the scanner before returning.
+- Windows: each scan has its own stop flag, so a driver thread that was given
+  up on stays stopped when a new scan starts.
+- Windows: a WIA 1.0 transfer stopped by cancel or timeout reports that
+  reason, not "could not read a scanned page"; a WIA 2.0 stream the driver
+  requested but never wrote is not an incomplete page.
+- Linux: Grayscale no longer picks a dithered 1-bit mode ("Gray[Error
+  Diffusion]" on Brother scanners); "True Gray" is used. The `sane_cancel`
+  nudge runs on a helper thread so a blocked backend cannot hold the caller.
+- The "scanner was not found" error no longer names the CLI and says the ID
+  may have changed; the "earlier scan" error also covers a scanner search.
+
 ### Added
 
 - `pagescan list` and `pagescan scan` commands that print one JSON object on

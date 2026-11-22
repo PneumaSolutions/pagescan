@@ -5,7 +5,7 @@
 //! time; on Windows the driver's thread decodes pages ahead of the caller, but
 //! waits once two are waiting (`MAXIMUM_WAITING_PAGES`). The memory cap
 //! ([`crate::MAXIMUM_SCAN_BYTES`]) counts only pages still held.
-use crate::decode;
+use crate::{common::activity::Activity, decode};
 use image::DynamicImage;
 
 pub(crate) type OnPage<'a> = &'a mut dyn FnMut(usize, DynamicImage);
@@ -14,6 +14,9 @@ pub(crate) struct Pages<'a> {
     kept: Vec<DynamicImage>,
     count: usize,
     on_page: Option<OnPage<'a>>,
+    /// Touched when a page arrives and again after the caller's callback
+    /// returns, so the callback's time does not count toward the timeout.
+    activity: Option<Activity>,
     // Windows checks the cap in its driver callback instead (`add_page`).
     #[cfg_attr(windows, allow(dead_code))]
     limit: u64,
@@ -25,7 +28,19 @@ impl<'a> Pages<'a> {
             kept: vec![],
             count: 0,
             on_page,
+            activity: None,
             limit: crate::MAXIMUM_SCAN_BYTES,
+        }
+    }
+
+    pub(crate) fn with_activity(mut self, activity: Activity) -> Self {
+        self.activity = Some(activity);
+        self
+    }
+
+    fn touch(&self) {
+        if let Some(activity) = &self.activity {
+            activity.touch();
         }
     }
 
@@ -56,11 +71,13 @@ impl<'a> Pages<'a> {
     ) -> Result<(), String> {
         decode::check_total_within(&self.kept, &page, self.limit)?;
         self.count += 1;
+        self.touch();
         done(self.count);
         match self.on_page.as_mut() {
             Some(on_page) => on_page(self.count, page),
             None => self.kept.push(page),
         }
+        self.touch();
         Ok(())
     }
 
@@ -74,6 +91,7 @@ impl<'a> Pages<'a> {
                 Some(on_page) => on_page(first + offset, page),
                 None => self.kept.push(page),
             }
+            self.touch();
         }
     }
 
@@ -131,5 +149,19 @@ mod tests {
             streamed.accept(big(), |_| {}).unwrap();
         }
         assert_eq!(streamed.count(), 5);
+    }
+
+    #[test]
+    fn time_inside_the_callback_does_not_count_toward_the_timeout() {
+        use std::time::{Duration, Instant};
+        let clock = Activity::new(Duration::from_millis(300));
+        let mut on_page = |_, _| std::thread::sleep(Duration::from_millis(400));
+        let mut pages = Pages::new(Some(&mut on_page)).with_activity(clock.clone());
+        pages.accept(page(1), |_| {}).unwrap();
+        // The callback took longer than the whole timeout, yet the scan has
+        // not timed out: the clock restarted when the callback returned.
+        assert!(!clock.expired(Instant::now()));
+        pages.hand_over(2, vec![page(2)]);
+        assert!(!clock.expired(Instant::now()));
     }
 }

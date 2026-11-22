@@ -210,8 +210,10 @@ scanned (many backends default to a smaller area).
 
 ### Timeouts
 
-`--timeout` limits the whole scan. On macOS, finding the device takes up to
-10 seconds before scanning starts, and that time counts toward the timeout.
+`--timeout` is an inactivity timeout: the scan stops when the scanner has
+delivered nothing (page data, progress, a page) for that long. A long feeder
+run that keeps delivering pages is not cut off, however long it lasts. On
+macOS, finding the device takes up to 10 seconds before scanning starts.
 
 If the scanner driver stops responding, so that neither the timeout nor a
 cancel can take effect, the scan gives up on it about 30 seconds after the
@@ -219,8 +221,8 @@ timeout or `cancel` (on Windows and Linux): the result has `"ok": false`, an
 error saying the driver stopped responding, and the pages captured before
 that point, saved and listed as usual. If even that does not happen (macOS,
 or a save that never returns), the tool prints a failure result
-(`"ok": false`, `"files": []`) 60 seconds after the timeout, or 60 seconds
-after `cancel`, and exits with code 1; pages captured are then lost.
+(`"ok": false`, `"files": []`) 60 seconds after the timeout has passed with
+no progress at all, or 60 seconds after `cancel`, and exits with code 1; pages captured are then lost.
 
 ### Limits
 

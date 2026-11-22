@@ -224,10 +224,34 @@ fn watch_stdin_for_cancel(input: impl Read) {
     }
 }
 
+/// Whether the scan has outlived the library's own timeout handling.
+/// `--timeout` is an inactivity timeout (the driver silent that long), so
+/// `idle` is the time since the last progress event, not since the start: a
+/// long run that keeps delivering pages is never cut off. `since_cancel` is
+/// the time since a cancel request, if any.
+fn is_stuck(idle: Duration, timeout: Duration, since_cancel: Option<Duration>) -> bool {
+    idle > timeout.saturating_add(WATCHDOG_GRACE)
+        || since_cancel.is_some_and(|t| t > WATCHDOG_GRACE)
+}
+
+/// Milliseconds since `started` at the latest progress event.
+type LastEvent = std::sync::Arc<std::sync::atomic::AtomicU64>;
+
+fn touch(last: &LastEvent, started: Instant) {
+    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    last.fetch_max(ms, Ordering::AcqRel);
+}
+
 /// If the driver never returns (so neither the timeout nor a cancel can take
 /// effect), print a failure result and exit, so callers are not left hanging.
-fn start_watchdog(timeout: Duration, format: Format, dpi: u32, color: ColorMode) {
-    let started = Instant::now();
+fn start_watchdog(
+    timeout: Duration,
+    format: Format,
+    dpi: u32,
+    color: ColorMode,
+    started: Instant,
+    last: LastEvent,
+) {
     std::thread::spawn(move || {
         let mut cancelled_at = None;
         loop {
@@ -235,8 +259,10 @@ fn start_watchdog(timeout: Duration, format: Format, dpi: u32, color: ColorMode)
             if cancelled_at.is_none() && CANCEL_REQUESTED.load(Ordering::Acquire) {
                 cancelled_at = Some(Instant::now());
             }
-            let stuck = started.elapsed() > timeout.saturating_add(WATCHDOG_GRACE)
-                || cancelled_at.is_some_and(|at| at.elapsed() > WATCHDOG_GRACE);
+            let idle = started
+                .elapsed()
+                .saturating_sub(Duration::from_millis(last.load(Ordering::Acquire)));
+            let stuck = is_stuck(idle, timeout, cancelled_at.map(|at| at.elapsed()));
             if stuck && !RESULT_CLAIMED.swap(true, Ordering::AcqRel) {
                 print_result(&json!({
                     "ok": false,
@@ -287,13 +313,18 @@ fn save_pages(
 fn scan(command: ScanCommand) -> (u8, Value) {
     // Let the caller stop the scan by writing "cancel" to stdin.
     std::thread::spawn(|| watch_stdin_for_cancel(std::io::stdin()));
+    let started = Instant::now();
+    let last = LastEvent::default();
     start_watchdog(
         command.options.timeout,
         command.format,
         command.options.dpi,
         command.options.color,
+        started,
+        last.clone(),
     );
     let outcome = pagescan::scan(&command.options, |event| {
+        touch(&last, started);
         if command.progress {
             let line = match event {
                 Progress::Percent(n) => json!({ "progress": n }),
@@ -337,6 +368,27 @@ fn scan(command: ScanCommand) -> (u8, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_watchdog_counts_silence_not_total_run_time() {
+        let timeout = Duration::from_secs(900);
+        // Two hours in, with a progress event a second ago: fine.
+        assert!(!is_stuck(Duration::from_secs(1), timeout, None));
+        // Silent past the timeout plus the grace: stuck.
+        assert!(!is_stuck(Duration::from_secs(959), timeout, None));
+        assert!(is_stuck(Duration::from_secs(961), timeout, None));
+        // A cancel the library did not honour within the grace: stuck.
+        assert!(!is_stuck(
+            Duration::ZERO,
+            timeout,
+            Some(Duration::from_secs(59))
+        ));
+        assert!(is_stuck(
+            Duration::ZERO,
+            timeout,
+            Some(Duration::from_secs(61))
+        ));
+    }
 
     fn args(list: &[&str]) -> Vec<OsString> {
         list.iter().map(OsString::from).collect()
