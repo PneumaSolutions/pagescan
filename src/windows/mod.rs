@@ -984,7 +984,6 @@ mod tests {
         };
         for _ in 0..2 {
             let stream = unsafe { callback.GetNextStream(0, &BSTR::new(), &BSTR::new()) }.unwrap();
-            assert!(unsafe { callback.GetNextStream(0, &BSTR::new(), &BSTR::new()) }.is_err());
             unsafe {
                 stream
                     .Write(
@@ -995,6 +994,9 @@ mod tests {
                     .ok()
                     .unwrap();
             }
+            // Part of a page is written: asking for another stream now is
+            // refused (an unwritten stream, by contrast, is replaced).
+            assert!(unsafe { callback.GetNextStream(0, &BSTR::new(), &BSTR::new()) }.is_err());
             unsafe { callback.TransferCallback(0, &end) }.unwrap();
         }
         {
