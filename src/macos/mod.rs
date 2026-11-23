@@ -32,7 +32,7 @@ use image::DynamicImage;
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::Retained,
-    runtime::{AnyClass, AnyObject, Bool, ProtocolObject},
+    runtime::{AnyObject, Bool, ProtocolObject},
 };
 use objc2_foundation::{
     NSArray, NSDate, NSDefaultRunLoopMode, NSError, NSIndexSet, NSNotFound, NSNumber, NSObject,
@@ -364,17 +364,37 @@ fn run_briefly() {
     }
 }
 
+unsafe extern "C" {
+    fn dlsym(
+        handle: *mut std::ffi::c_void,
+        symbol: *const std::ffi::c_char,
+    ) -> *mut std::ffi::c_void;
+}
+
+/// `RTLD_DEFAULT` on macOS: look the symbol up in everything loaded.
+const RTLD_DEFAULT: *mut std::ffi::c_void = -2isize as *mut std::ffi::c_void;
+
+/// The application the program made, if it is an AppKit app: AppKit's `NSApp`, looked up at run time so this
+/// library doesn't link AppKit. `sharedApplication` would make an application in a program that has none.
+fn running_app() -> Option<Retained<AnyObject>> {
+    // SAFETY: dlsym with a NUL-terminated name; the result is null or the address of AppKit's `NSApp` variable.
+    let symbol = unsafe { dlsym(RTLD_DEFAULT, c"NSApp".as_ptr()) };
+    if symbol.is_null() {
+        return None;
+    }
+    // SAFETY: `NSApp` is an `NSApplication *`, nil until the program makes its application.
+    unsafe { Retained::retain(*symbol.cast::<*mut AnyObject>()) }
+}
+
 /// Hand pending AppKit events (key presses, clicks) to the application, as
-/// its own event loop would, when the process is an AppKit app. A command
-/// line program has no `NSApplication` class loaded, and nothing happens.
+/// its own event loop would, when the process is an AppKit app. While a window
+/// is modal, only events for it go through, as in AppKit's own modal loop.
 fn dispatch_app_events() {
-    let Some(class) = AnyClass::get(c"NSApplication") else {
+    let Some(app) = running_app() else {
         return;
     };
-    // SAFETY: on the main thread (checked by every caller's MainThreadMarker);
-    // `sharedApplication` returns the app the GUI program created.
-    let app: Option<Retained<AnyObject>> = unsafe { msg_send![class, sharedApplication] };
-    let Some(app) = app else { return };
+    // SAFETY: on the main thread (checked by every caller's MainThreadMarker).
+    let modal: Option<Retained<AnyObject>> = unsafe { msg_send![&app, modalWindow] };
     let past = NSDate::distantPast();
     // A bound, so a flood of events cannot keep the scan from being serviced.
     for _ in 0..64 {
@@ -391,9 +411,31 @@ fn dispatch_app_events() {
             ]
         };
         let Some(event) = event else { break };
+        if let Some(modal) = &modal
+            && !reaches_modal(&event, modal)
+        {
+            // Dropped, as a click outside a modal window is.
+            continue;
+        }
         // SAFETY: an event the application itself just dequeued.
         let () = unsafe { msg_send![&app, sendEvent: &*event] };
     }
+}
+
+/// Whether `event` may go through while `modal` is the modal window: it has no window, or it is for the modal
+/// window, one of its sheets, or a window that works while another is modal (a panel).
+fn reaches_modal(event: &AnyObject, modal: &AnyObject) -> bool {
+    // SAFETY: `event` is an NSEvent and `modal` an NSWindow, on the main thread.
+    let window: Option<Retained<AnyObject>> = unsafe { msg_send![event, window] };
+    let Some(window) = window else { return true };
+    if std::ptr::eq(&*window, modal) {
+        return true;
+    }
+    let parent: Option<Retained<AnyObject>> = unsafe { msg_send![&window, sheetParent] };
+    if parent.is_some_and(|parent| std::ptr::eq(&*parent, modal)) {
+        return true;
+    }
+    unsafe { msg_send![&window, worksWhenModal] }
 }
 
 /// Clears [`APP_EVENTS`] when the scan ends, however it ends.
@@ -1060,6 +1102,15 @@ mod tests {
 
     /// Tests of the flag share the process-wide current flag.
     static FLAG_TESTS: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn dispatching_app_events_does_not_make_a_program_an_app() {
+        dispatch_app_events();
+        assert!(
+            running_app().is_none(),
+            "the test program has no NSApplication, and none was made"
+        );
+    }
 
     #[test]
     fn a_panicking_listing_on_the_main_thread_is_an_error_not_an_abort() {
