@@ -18,6 +18,7 @@ use crate::{
     common::{
         activity::Activity,
         delivery::{OnPage, Pages},
+        listing::{NO_RESPONSE, SOURCE_TIMEOUT},
         worker::{self, Action, Link, Watchdog},
     },
     output, resolution,
@@ -429,7 +430,89 @@ fn device_sources(session: &Session, name: &str) -> Result<Vec<Source>, ScanErro
     Ok(sources)
 }
 
+/// What the listing thread tells the caller.
+enum Listed {
+    Found(Vec<(String, String)>),
+    Sources(Result<Vec<Source>, ScanError>),
+    Failed(ScanError),
+}
+
+/// How long a listing waits for SANE's own list of devices, which includes waiting for an earlier operation to
+/// leave SANE; as on Windows.
+const DEVICE_LIST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// SANE can do one thing at a time, so scanners are asked one after another, on a thread the caller can give up on:
+/// a driver that doesn't answer within [`SOURCE_TIMEOUT`] is listed with an error, and so are the scanners after
+/// it, which SANE can no longer be asked about.
 pub fn devices() -> Result<Vec<Device>, ScanError> {
+    ffi::api()?;
+    let (sender, receiver) = mpsc::channel();
+    let link = Link::default();
+    let guard = link.worker_guard();
+    let spawned = std::thread::Builder::new()
+        .name("pagescan-sane-list".into())
+        .spawn(move || {
+            let _guard = guard;
+            if let Err(e) = list_thread(&sender) {
+                let _ = sender.send(Listed::Failed(e));
+            }
+        });
+    if let Err(e) = spawned {
+        return Err(ScanError::new(format!(
+            "Could not start the scanner search: {e}"
+        )));
+    }
+    let found = match receiver.recv_timeout(DEVICE_LIST_TIMEOUT) {
+        Ok(Listed::Found(found)) => found,
+        Ok(Listed::Failed(e)) => return Err(e),
+        Ok(Listed::Sources(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+            return Err(ScanError::new("The scanner search stopped unexpectedly."));
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            link.abandon();
+            return Err(ScanError::new(NO_RESPONSE));
+        }
+    };
+    let mut stuck = false;
+    let mut devices = Vec::with_capacity(found.len());
+    for (id, name) in found {
+        let sources = if stuck {
+            Err(ScanError::new(NO_RESPONSE))
+        } else {
+            match receiver.recv_timeout(SOURCE_TIMEOUT) {
+                Ok(Listed::Sources(sources)) => sources,
+                Ok(Listed::Failed(e)) => Err(e),
+                Ok(Listed::Found(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    Err(ScanError::new("The scanner search stopped unexpectedly."))
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    crate::debug(&format!("{id}: driver did not respond"));
+                    stuck = true;
+                    link.abandon();
+                    Err(ScanError::new(NO_RESPONSE))
+                }
+            }
+        };
+        devices.push(match sources {
+            Ok(sources) => Device {
+                id,
+                name,
+                sources,
+                error: None,
+            },
+            Err(e) => Device {
+                id,
+                name,
+                sources: vec![],
+                error: Some(e.message),
+            },
+        });
+    }
+    Ok(devices)
+}
+
+/// On the listing thread: the device list, then each device's sources, in order.
+fn list_thread(sender: &mpsc::Sender<Listed>) -> Result<(), ScanError> {
     let api = ffi::api()?;
     let session = Session::start(api)?;
     let mut list: *const *const ffi::SANE_Device = std::ptr::null();
@@ -464,23 +547,19 @@ pub fn devices() -> Result<Vec<Device>, ScanError> {
             found.push((id.clone(), display_name(&id, &vendor, &model)));
         }
     }
-    Ok(found
-        .into_iter()
-        .map(|(id, name)| match device_sources(&session, &id) {
-            Ok(sources) => Device {
-                id,
-                name,
-                sources,
-                error: None,
-            },
-            Err(e) => Device {
-                id,
-                name,
-                sources: vec![],
-                error: Some(e.message),
-            },
-        })
-        .collect())
+    let ids: Vec<String> = found.iter().map(|(id, _)| id.clone()).collect();
+    if sender.send(Listed::Found(found)).is_err() {
+        return Ok(());
+    }
+    for id in ids {
+        if sender
+            .send(Listed::Sources(device_sources(&session, &id)))
+            .is_err()
+        {
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 fn display_name(id: &str, vendor: &str, model: &str) -> String {

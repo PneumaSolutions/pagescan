@@ -11,7 +11,7 @@ pub mod decode;
     allow(dead_code)
 )]
 pub(crate) mod delivery;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod listing;
 #[cfg(any(target_os = "macos", test))]

@@ -80,11 +80,15 @@ Success:
 
 ### Timing and unresponsive drivers
 
-`list` waits at most about 8 seconds for each scanner's sources. Scanners
-are asked in parallel, so the whole command normally finishes within about
-10 seconds even when a driver hangs (asking Windows for the device list
-itself is limited to 15 seconds; if that runs out, `list` fails with
-`"ok": false` and `"hresult": null`). A scanner whose driver does not
+`list` waits at most about 8 seconds for each scanner's sources. On
+Windows scanners are asked in parallel, so the whole command normally
+finishes within about 10 seconds even when a driver hangs (asking Windows
+for the device list itself is limited to 15 seconds; if that runs out,
+`list` fails with `"ok": false` and `"hresult": null`). On Linux SANE can
+do one thing at a time, so scanners are asked one after another: a driver
+that does not answer within 8 seconds ends the listing, and it and the
+scanners after it are listed with an `error`. Asking SANE for the device
+list is limited to 15 seconds, as on Windows. A scanner whose driver does not
 answer in time is still listed, with `"sources": []` and an `error` such
 as "The scanner driver did not respond. ...". Clients should show such a
 scanner as unavailable rather than offering to scan with it; running `list`
