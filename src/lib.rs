@@ -64,6 +64,7 @@ pub(crate) const NOT_FOUND: &str = "The scanner was not found. Check that it is 
 
 /// A scanner.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[non_exhaustive]
 pub struct Device {
     pub id: String,
     pub name: String,
@@ -74,8 +75,21 @@ pub struct Device {
     pub error: Option<String>,
 }
 
+impl Device {
+    /// A scanner as [`list_scanners`] reports one, for tests of code that uses it.
+    pub fn new(id: impl Into<String>, name: impl Into<String>, sources: Vec<Source>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            sources,
+            error: None,
+        }
+    }
+}
+
 /// A paper source on a scanner.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[non_exhaustive]
 pub struct Source {
     /// Source ID; pass to [`ScanOptions::source`] as [`SourceChoice::Id`].
     /// On Windows (WIA 2.0) this is the driver's item name; for WIA 1.0
@@ -85,8 +99,20 @@ pub struct Source {
     pub duplex: bool,
 }
 
+impl Source {
+    /// A paper source as [`list_scanners`] reports one, for tests of code that uses it.
+    pub fn new(id: impl Into<String>, kind: SourceKind, duplex: bool) -> Self {
+        Self {
+            id: id.into(),
+            kind,
+            duplex,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum SourceKind {
     Flatbed,
     Feeder,
@@ -94,6 +120,7 @@ pub enum SourceKind {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum ColorMode {
     #[default]
     Color,
@@ -102,6 +129,7 @@ pub enum ColorMode {
 
 /// Which source to scan from.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum SourceChoice {
     /// The flatbed if the scanner has one, otherwise its first source.
     #[default]
@@ -113,6 +141,7 @@ pub enum SourceChoice {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ScanOptions {
     /// Device ID, as listed in [`Device::id`].
     pub device: String,
@@ -160,6 +189,7 @@ impl ScanOptions {
 /// After [`scan_with_pages`], `pages` is empty and `delivered` counts the
 /// pages handed to the callback.
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct ScanOutcome {
     pub pages: Vec<DynamicImage>,
     /// Pages handed to [`scan_with_pages`]'s callback instead of kept here.
@@ -175,6 +205,7 @@ impl ScanOutcome {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ScanError {
     pub message: String,
     /// The Windows HRESULT, when the error came from Windows or the driver.
@@ -239,6 +270,7 @@ impl From<std::io::Error> for ScanError {
 
 /// Progress reported during a scan.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub enum Progress {
     /// Percent of the current page transferred (0 to 100).
     Percent(i32),

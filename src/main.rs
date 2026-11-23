@@ -329,6 +329,8 @@ fn scan(command: ScanCommand) -> (u8, Value) {
             let line = match event {
                 Progress::Percent(n) => json!({ "progress": n }),
                 Progress::PageDone(n) => json!({ "page": n }),
+                // A kind of event this version doesn't print.
+                _ => return,
             };
             // A closed stderr must not abort the scan.
             let _ = writeln!(std::io::stderr(), "{line}");

@@ -8,6 +8,29 @@ uses [Semantic Versioning](https://semver.org/).
 
 First public release.
 
+### Review 2026-11-23 fixes (tested on a real Mac)
+
+- macOS: one device browser is kept for the life of the process. A new
+  browser per call gave the same scanner a new device object, after which a
+  network scanner kept disappearing and reappearing and never answered: a
+  scan after a listing (or after a cancel) in the same process always failed
+  with "The scanner did not respond". A session left open is closed before a
+  new one, and a cancel while connecting waits for the pending open so it can
+  be closed (about 1.7 s instead of 0.2 s).
+- macOS: no longer panics when ImageCaptureCore hands back nil for a
+  functional unit or its list of types, which it does after such a cancel.
+- macOS: a device error stops the scanner (a feeder would keep feeding) and a
+  cancel's reason is kept over a later driver error; a session the scanner
+  closes mid-scan ends the scan instead of waiting out the timeout.
+- Windows: the WIA 1.0 feeder loop no longer starts another transfer after a
+  cancel, timeout or abandon.
+- Linux: each scan has its own cancel flag, made when `scan` is called, so a
+  cancel sent while the scan waits for SANE is no longer lost.
+- `Device`, `Source`, `ScanOptions`, `ScanOutcome`, `ScanError`, `Progress`,
+  `SourceKind`, `SourceChoice` and `ColorMode` are `#[non_exhaustive]`, so
+  later versions can add fields and variants. `Device::new` and `Source::new`
+  build them for tests.
+
 ### Review 2026-11-22 fixes
 
 - `ScanOptions::timeout` is now an inactivity timeout: a scan times out when
