@@ -581,7 +581,12 @@ fn wait(
         let cancelled = started && flag.load(Ordering::Acquire);
         match watchdog.check(Instant::now(), cancelled) {
             Action::Wait => {}
-            Action::Nudge => nudge_in_background(cancel_from_outside),
+            Action::Nudge if started => nudge_in_background(cancel_from_outside),
+            // Still waiting for the SANE lock: the open handle is another scan's, and this one gives up on the lock
+            // by itself.
+            Action::Nudge => {
+                crate::debug("timed out waiting for SANE; not nudging another scan's handle")
+            }
             Action::Abandon => {
                 crate::debug("the scan thread did not stop; leaving it");
                 return (Err(ScanError::new(watchdog.reason(cancelled))), false);
