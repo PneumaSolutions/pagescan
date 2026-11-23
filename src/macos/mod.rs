@@ -35,8 +35,8 @@ use objc2::{
     runtime::{AnyClass, AnyObject, Bool, ProtocolObject},
 };
 use objc2_foundation::{
-    NSDate, NSDefaultRunLoopMode, NSError, NSIndexSet, NSNotFound, NSObject, NSObjectProtocol,
-    NSPoint, NSRect, NSRunLoop, NSString, NSURL,
+    NSArray, NSDate, NSDefaultRunLoopMode, NSError, NSIndexSet, NSNotFound, NSNumber, NSObject,
+    NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSString, NSUInteger, NSURL,
 };
 use objc2_image_capture_core::{
     ICDevice, ICDeviceBrowser, ICDeviceBrowserDelegate, ICDeviceDelegate, ICDeviceLocationTypeMask,
@@ -252,9 +252,18 @@ define_class!(
         fn did_select_unit(
             &self,
             _scanner: &ICScannerDevice,
-            unit: &ICScannerFunctionalUnit,
+            unit: Option<&ICScannerFunctionalUnit>,
             error: Option<&NSError>,
         ) {
+            // Declared non-null, but after a scan was cancelled while connecting, ImageCaptureCore
+            // calls this with no unit; reading its type would message nil and panic.
+            let Some(unit) = unit else {
+                if let Some(error) = error {
+                    let unknown = ICScannerFunctionalUnitType(NSUInteger::MAX);
+                    self.ivars().borrow_mut().selected.push((unknown, Some(describe(error))));
+                }
+                return;
+            };
             let kind = unsafe { unit.r#type() };
             self.ivars().borrow_mut().selected.push((kind, error.map(describe)));
         }
@@ -536,8 +545,12 @@ fn select_unit(
 }
 
 fn available_units(scanner: &ICScannerDevice) -> Vec<ICScannerFunctionalUnitType> {
-    let mut kinds: Vec<_> = unsafe { scanner.availableFunctionalUnitTypes() }
-        .to_vec()
+    // Declared non-null, but nil after a scan was cancelled while connecting.
+    let types: Option<Retained<NSArray<NSNumber>>> =
+        unsafe { msg_send![scanner, availableFunctionalUnitTypes] };
+    let mut kinds: Vec<_> = types
+        .map(|types| types.to_vec())
+        .unwrap_or_default()
         .iter()
         .map(|n| ICScannerFunctionalUnitType(n.unsignedIntegerValue()))
         .filter(|k| {
