@@ -199,7 +199,8 @@ in memory without saving. `scan_with_pages` streams instead: each page goes to a
 callback, by value, as soon as it is decoded, and is not kept in the
 outcome, for programs that show or read pages while a feeder is still
 running; the memory cap then counts only pages not yet handed over. On
-Linux and macOS a streaming scan holds one page at a time; on Windows the
+macOS a streaming scan holds one page at a time, and on Linux at most the
+next page while the callback has one; on Windows the
 driver waits once two decoded pages are waiting for the callback, so a slow
 callback slows the scanner instead of filling memory. `pagescan::cancel()`
 stops a running scan from any thread.

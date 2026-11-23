@@ -1,9 +1,10 @@
 //! Where a scan's pages go. A plain [`crate::scan`] keeps them all for its
 //! [`crate::ScanOutcome`]; [`crate::scan_with_pages`] streams them, handing
 //! each page to the caller as soon as it is decoded and keeping nothing it has
-//! handed over. On Linux and macOS a long feeder run then holds one page at a
-//! time; on Windows the driver's thread decodes pages ahead of the caller, but
-//! waits once two are waiting (`MAXIMUM_WAITING_PAGES`). The memory cap
+//! handed over. On Linux a long feeder run then holds the page the caller has
+//! and at most the next one, and on macOS one page at a time; on Windows the
+//! driver's thread decodes pages ahead of the caller, but waits once two are
+//! waiting (`MAXIMUM_WAITING_PAGES`). The memory cap
 //! ([`crate::MAXIMUM_SCAN_BYTES`]) counts only pages still held.
 use crate::{common::activity::Activity, decode};
 use image::DynamicImage;

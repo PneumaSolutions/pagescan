@@ -114,7 +114,12 @@ fn cancel_keeps_the_pages_already_scanned() {
             }
         },
     );
-    assert_eq!(outcome.page_count(), 2);
+    // The page after the cancel may already be read, and is kept; none after it is.
+    assert!(
+        (2..=3).contains(&outcome.page_count()),
+        "{}",
+        outcome.page_count()
+    );
     assert!(outcome.error.unwrap().message.contains("cancelled"));
 }
 

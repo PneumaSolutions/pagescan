@@ -313,7 +313,8 @@ pub fn scan(options: &ScanOptions, progress: impl FnMut(Progress)) -> ScanOutcom
 /// `PageDone`, before its own). The returned [`ScanOutcome`] has no `pages`
 /// (its [`ScanOutcome::delivered`] counts them) and only says how the scan
 /// ended, and [`MAXIMUM_SCAN_BYTES`] counts only pages not yet handed over.
-/// A long feeder run holds one page at a time on Linux and macOS; on Windows
+/// A long feeder run holds one page at a time on macOS, and on Linux the
+/// next page at most while `on_page` has one; on Windows
 /// the driver waits once two decoded pages are waiting for `on_page`, so a
 /// slow `on_page` slows the scanner instead of filling memory.
 ///

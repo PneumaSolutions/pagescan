@@ -496,9 +496,9 @@ pub fn scan(
     let flag = ScanFlag::begin();
     let activity = Activity::new(options.timeout);
     let mut pages = Pages::new(on_page).with_activity(activity.clone());
-    // One message in flight: the scan thread waits while the caller is busy
-    // with a page, so a slow caller holds one page, not a growing queue.
-    let (sender, receiver) = mpsc::sync_channel(1);
+    // No buffer: each message waits for the caller to take it, so while the
+    // caller is busy with a page the scan thread reads at most the next one.
+    let (sender, receiver) = mpsc::sync_channel(0);
     let link = Link::default();
     let thread_options = options.clone();
     let thread_activity = activity.clone();
