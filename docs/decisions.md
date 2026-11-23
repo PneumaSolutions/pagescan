@@ -34,7 +34,8 @@ Findings from ~/work/reviews/fable-paperback-scanning-2026-11-22.md that live in
 - L5: the Linux `sane_cancel` nudge runs on a helper thread. Test: a blocking nudge does not hold the caller.
 - L8: macOS stops the scanner when a page fails to decode. Not testable without hardware; type-checks.
 - L9 (library message): the SANE lock error now says "scan or scanner search".
-- Not done: M8's pagescan half (check cancel while connecting on macOS) needs a per-operation cancel flag, because a stale flag would abort listing; it stays open. Windows and macOS changes are checked by clippy for x86_64-pc-windows-gnu and both Apple targets here, and by CI tests on those platforms; no hardware run.
+- M8 (pagescan half): macOS scans each get their own cancel flag (`ScanFlag`, mirroring M7); `cancel()` reaches only the current scan, scanner searches have no flag so a stale cancel can never abort listing, and cancel is checked while browsing, opening the session and selecting the unit, returning "The scan was cancelled." promptly. Tests: flag scoping, stale cancel, older scan finishing. The connecting path itself needs hardware.
+- Windows and macOS changes are checked by clippy for x86_64-pc-windows-gnu and both Apple targets here, and by CI tests on those platforms; no hardware run.
 
 ## Open
 

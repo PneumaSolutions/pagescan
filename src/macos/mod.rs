@@ -48,11 +48,43 @@ use objc2_image_capture_core::{
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
-static CANCELLED: AtomicBool = AtomicBool::new(false);
+/// The cancel flag of the scan in progress, if any. Each scan has a flag of
+/// its own (the same design as the Windows backend), so [`cancel`] reaches
+/// only the current scan. Scanner searches never have one, and a flag left
+/// set by an earlier scan cannot abort anything, because a new scan starts
+/// with a fresh flag.
+static CURRENT: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+/// Holds a scan's cancel flag as the current one until dropped.
+struct ScanFlag(Arc<AtomicBool>);
+
+impl ScanFlag {
+    fn begin() -> Self {
+        let flag = Arc::new(AtomicBool::new(false));
+        *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(flag.clone());
+        Self(flag)
+    }
+}
+
+impl Drop for ScanFlag {
+    fn drop(&mut self) {
+        let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+        // Only clear our own entry, never a newer scan's.
+        if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, &self.0)) {
+            *current = None;
+        }
+    }
+}
+
+const CANCELLED_MESSAGE: &str = "The scan was cancelled.";
+
 /// Set while a scan or a scanner search is using ImageCaptureCore. The main
 /// run loop also services work posted from other threads, so without this a
 /// search posted from a worker thread could start in the middle of a scan.
@@ -106,8 +138,12 @@ fn post_to_main_thread(job: main_hop::Job) {
 /// Set for the length of a scan whose options ask for app events.
 static APP_EVENTS: AtomicBool = AtomicBool::new(false);
 
+/// Stops the scan in progress, including while it is still connecting. Does
+/// nothing when no scan is running, and never affects a scanner search.
 pub fn cancel() {
-    CANCELLED.store(true, Ordering::Release);
+    if let Some(flag) = &*CURRENT.lock().unwrap_or_else(|e| e.into_inner()) {
+        flag.store(true, Ordering::Release);
+    }
 }
 
 /// How long to keep browsing after local devices are listed, so Bonjour
@@ -133,6 +169,9 @@ struct Events {
     pages: Vec<PathBuf>,
     completed: Option<Option<String>>,
     device_error: Option<String>,
+    /// The current scan's cancel flag. Unset for a scanner search, which
+    /// therefore can never be cancelled.
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 fn describe(error: &NSError) -> String {
@@ -245,11 +284,38 @@ impl Delegate {
     }
 
     /// Run the main run loop until `done` is true or `timeout` passes.
-    fn pump(&self, timeout: Duration, mut done: impl FnMut(&Events) -> bool) -> bool {
+    fn pump(&self, timeout: Duration, done: impl FnMut(&Events) -> bool) -> bool {
+        self.pump_with(timeout, false, done)
+    }
+
+    /// Like [`pump`](Self::pump), but also returns false at once if the
+    /// current scan is cancelled. Check [`cancelled`](Self::cancelled) to
+    /// tell that from a timeout.
+    fn pump_unless_cancelled(&self, timeout: Duration, done: impl FnMut(&Events) -> bool) -> bool {
+        self.pump_with(timeout, true, done)
+    }
+
+    fn cancelled(&self) -> bool {
+        self.ivars()
+            .borrow()
+            .cancel
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire))
+    }
+
+    fn pump_with(
+        &self,
+        timeout: Duration,
+        stop_on_cancel: bool,
+        mut done: impl FnMut(&Events) -> bool,
+    ) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
             if done(&self.ivars().borrow()) {
                 return true;
+            }
+            if stop_on_cancel && self.cancelled() {
+                return false;
             }
             if Instant::now() >= deadline {
                 return false;
@@ -360,7 +426,7 @@ fn browse(delegate: &Delegate, want: Option<&str>) -> Retained<ICDeviceBrowser> 
     }
     let started = Instant::now();
     let mut local_done_at: Option<Instant> = None;
-    delegate.pump(BROWSE_LIMIT, |events| {
+    delegate.pump_unless_cancelled(BROWSE_LIMIT, |events| {
         if let Some(id) = want
             && events.devices.iter().any(|d| device_id(d) == id)
         {
@@ -410,12 +476,18 @@ fn open_session(delegate: &Delegate, scanner: &ICScannerDevice) -> Result<(), St
         scanner.setDelegate(Some(ProtocolObject::from_ref(delegate)));
         scanner.requestOpenSession();
     }
-    if !delegate.pump(SESSION_TIMEOUT, |e| e.session_opened.is_some()) {
+    if !delegate.pump_unless_cancelled(SESSION_TIMEOUT, |e| e.session_opened.is_some()) {
+        if delegate.cancelled() {
+            return Err(CANCELLED_MESSAGE.into());
+        }
         return Err("The scanner did not respond. Check that it is on and connected.".into());
     }
     delegate.events().session_opened.take().unwrap_or(Ok(()))?;
     // The scanner reports ready and selects its default unit shortly after.
-    delegate.pump(SELECT_TIMEOUT, |e| e.ready || !e.selected.is_empty());
+    delegate.pump_unless_cancelled(SELECT_TIMEOUT, |e| e.ready || !e.selected.is_empty());
+    if delegate.cancelled() {
+        return Err(CANCELLED_MESSAGE.into());
+    }
     Ok(())
 }
 
@@ -446,13 +518,16 @@ fn select_unit(
     }
     delegate.events().selected.clear();
     unsafe { scanner.requestSelectFunctionalUnit(kind) };
-    let found = delegate.pump(SELECT_TIMEOUT, |e| {
+    let found = delegate.pump_unless_cancelled(SELECT_TIMEOUT, |e| {
         e.selected
             .iter()
             .any(|(k, err)| *k == kind || err.is_some())
     });
     if let Some((_, Some(err))) = delegate.events().selected.iter().find(|(_, e)| e.is_some()) {
         return Err(err.clone());
+    }
+    if delegate.cancelled() && !found {
+        return Err(CANCELLED_MESSAGE.into());
     }
     match selected_unit(scanner) {
         Some(unit) if found && unsafe { unit.r#type() } == kind => Ok(unit),
@@ -777,8 +852,8 @@ fn run_scan(
         }
         match &stop {
             None => {
-                let reason = if CANCELLED.load(Ordering::Acquire) {
-                    Some("The scan was cancelled.")
+                let reason = if delegate.cancelled() {
+                    Some(CANCELLED_MESSAGE)
                 } else if activity.expired(Instant::now()) {
                     Some("The scan timed out.")
                 } else if pages >= MAXIMUM_PAGES {
@@ -817,10 +892,12 @@ pub fn scan(
         Ok(busy) => busy,
         Err(e) => return fail(e.message),
     };
-    CANCELLED.store(false, Ordering::Release);
+    // A fresh flag for this scan, so an earlier cancel cannot reach it.
+    let flag = ScanFlag::begin();
     let _app_events = AppEvents::start(options.app_events);
     let activity = Activity::new(options.timeout);
     let delegate = Delegate::new(mtm);
+    delegate.events().cancel = Some(flag.0.clone());
     let browser = browse(&delegate, Some(&options.device));
     let scanner = delegate
         .events()
@@ -832,6 +909,9 @@ pub fn scan(
         browser: &browser,
         scanners: scanner.as_slice(),
     };
+    if delegate.cancelled() {
+        return fail(CANCELLED_MESSAGE.into());
+    }
     let Some(scanner) = scanner.as_ref() else {
         return fail(crate::NOT_FOUND.into());
     };
@@ -895,6 +975,51 @@ pub fn scan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tests of the flag share the process-wide current flag.
+    static FLAG_TESTS: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn cancel_reaches_only_the_current_scan() {
+        let _serial = FLAG_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let old = ScanFlag::begin();
+        let new = ScanFlag::begin();
+        assert!(!new.0.load(Ordering::Acquire));
+        cancel();
+        assert!(new.0.load(Ordering::Acquire));
+        assert!(!old.0.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_stale_cancel_does_not_reach_the_next_scan() {
+        let _serial = FLAG_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let first = ScanFlag::begin();
+            cancel();
+            assert!(first.0.load(Ordering::Acquire));
+        }
+        // With no scan running, cancel does nothing at all.
+        cancel();
+        let second = ScanFlag::begin();
+        assert!(!second.0.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn finishing_an_old_scan_does_not_unregister_a_newer_one() {
+        let _serial = FLAG_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let old = ScanFlag::begin();
+        let new = ScanFlag::begin();
+        drop(old);
+        cancel();
+        assert!(new.0.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_search_has_no_cancel_flag() {
+        // Searches never call `ScanFlag::begin`, so `Events` starts without
+        // a flag and `pump_unless_cancelled` has nothing to check.
+        assert!(Events::default().cancel.is_none());
+    }
 
     #[test]
     fn source_choice_maps_to_functional_units() {
