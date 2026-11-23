@@ -834,6 +834,18 @@ fn set_mode(handle: &Handle, color: ColorMode) {
         }
         crate::debug(&format!("mode {value} is not 8-bit gray; trying another"));
     }
+    // Every gray mode was 1-bit, and the last is still set: scan in color instead, which converts to gray without
+    // dithering.
+    if color == ColorMode::Gray {
+        for value in mode_candidates(&info.strings, ColorMode::Color) {
+            if handle.set_string("mode", &value).is_ok() {
+                crate::debug(&format!(
+                    "no 8-bit gray mode; scanning in {value} and converting"
+                ));
+                return;
+            }
+        }
+    }
 }
 
 fn set_resolution(handle: &Handle, dpi: u32) -> Result<(), ScanError> {
