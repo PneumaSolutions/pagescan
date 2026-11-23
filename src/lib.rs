@@ -159,14 +159,18 @@ pub struct ScanOptions {
     /// seconds after the timeout (or after [`cancel`]) and leaves the
     /// driver's thread behind (see [`stuck_driver_threads`]). On macOS the
     /// scanner is asked to stop, and the scan returns at most 15 seconds
-    /// later.
+    /// later. Connecting to the scanner has limits of its own on macOS (30
+    /// seconds to open it, 20 to switch source), whatever this is set to.
     pub timeout: Duration,
     /// macOS only, for GUI apps that scan from their main thread: while the
     /// scan waits for the scanner, also dispatch the app's pending AppKit
     /// events, so its windows respond and a Stop button can call [`cancel`].
     /// The app's event handlers then run during the scan, so it must keep
-    /// them from starting another scan. Ignored elsewhere, and by programs
-    /// without an `NSApplication`.
+    /// them from starting another scan (which fails), and from closing or
+    /// freeing a window whose handler started this scan, which would be gone
+    /// when the scan returns to it. While a window is modal, only its events
+    /// are dispatched. Ignored elsewhere, and by programs without an
+    /// `NSApplication`.
     pub app_events: bool,
 }
 
