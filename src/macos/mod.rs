@@ -418,21 +418,47 @@ fn device_name(device: &ICScannerDevice) -> String {
         .unwrap_or_else(|| "Scanner".into())
 }
 
+thread_local! {
+    /// The one device browser, started on first use and never stopped. Stopping a browser and starting another in
+    /// the same process gives the same scanner a new device object, and a network scanner then keeps disappearing
+    /// and reappearing, and never answers a session request: listing and then scanning failed every time.
+    static BROWSER: RefCell<Option<Retained<ICDeviceBrowser>>> = const { RefCell::new(None) };
+}
+
 /// Start browsing for scanners and wait for local devices plus a grace
 /// period for network devices. Stop early once `want` is found.
 fn browse(delegate: &Delegate, want: Option<&str>) -> Retained<ICDeviceBrowser> {
-    let browser = unsafe { ICDeviceBrowser::new() };
-    let mask = ICDeviceTypeMask::Scanner.0
-        | ICDeviceLocationTypeMask::Local.0
-        | ICDeviceLocationTypeMask::Shared.0
-        | ICDeviceLocationTypeMask::Bonjour.0
-        | ICDeviceLocationTypeMask::Bluetooth.0
-        | ICDeviceLocationTypeMask::Remote.0;
-    unsafe {
-        browser.setDelegate(Some(ProtocolObject::from_ref(delegate)));
-        browser.setBrowsedDeviceTypeMask(ICDeviceTypeMask(mask));
-        browser.start();
-    }
+    let existing = BROWSER.with_borrow(Clone::clone);
+    let browser = if let Some(browser) = existing {
+        unsafe { browser.setDelegate(Some(ProtocolObject::from_ref(delegate))) };
+        // A browser announces each device once, to the delegate it had then, so the ones it knows are read from it.
+        let known: Vec<Retained<ICScannerDevice>> = unsafe { browser.devices() }
+            .map(|devices| devices.to_vec())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|device| device.downcast::<ICScannerDevice>().ok())
+            .collect();
+        let mut events = delegate.events();
+        events.devices = known;
+        events.enumerated_local = true;
+        drop(events);
+        browser
+    } else {
+        let browser = unsafe { ICDeviceBrowser::new() };
+        let mask = ICDeviceTypeMask::Scanner.0
+            | ICDeviceLocationTypeMask::Local.0
+            | ICDeviceLocationTypeMask::Shared.0
+            | ICDeviceLocationTypeMask::Bonjour.0
+            | ICDeviceLocationTypeMask::Bluetooth.0
+            | ICDeviceLocationTypeMask::Remote.0;
+        unsafe {
+            browser.setDelegate(Some(ProtocolObject::from_ref(delegate)));
+            browser.setBrowsedDeviceTypeMask(ICDeviceTypeMask(mask));
+            browser.start();
+        }
+        BROWSER.with_borrow_mut(|slot| *slot = Some(browser.clone()));
+        browser
+    };
     let started = Instant::now();
     let mut local_done_at: Option<Instant> = None;
     delegate.pump_unless_cancelled(BROWSE_LIMIT, |events| {
@@ -466,7 +492,7 @@ impl Drop for Detach<'_> {
             for scanner in self.scanners {
                 scanner.setDelegate(None);
             }
-            self.browser.stop();
+            // Left running for the next call; see BROWSER.
             self.browser.setDelegate(None);
         }
     }
@@ -481,12 +507,20 @@ fn open_session(delegate: &Delegate, scanner: &ICScannerDevice) -> Result<(), St
         events.selected.clear();
         events.device_error = None;
     }
-    unsafe {
-        scanner.setDelegate(Some(ProtocolObject::from_ref(delegate)));
-        scanner.requestOpenSession();
+    unsafe { scanner.setDelegate(Some(ProtocolObject::from_ref(delegate))) };
+    // The device object lives as long as the process (see BROWSER), so a session an earlier call couldn't close is
+    // still open, and a new request would fail.
+    if unsafe { scanner.hasOpenSession() } {
+        unsafe { scanner.requestCloseSession() };
+        delegate.pump(CLOSE_TIMEOUT, |e| e.session_closed);
+        delegate.events().session_closed = false;
     }
+    unsafe { scanner.requestOpenSession() };
     if !delegate.pump_unless_cancelled(SESSION_TIMEOUT, |e| e.session_opened.is_some()) {
         if delegate.cancelled() {
+            // The request goes on after a cancel, and an answer nobody waits for leaves the session open, which
+            // makes every later request fail. Wait for it, so close_session can close it.
+            delegate.pump(SESSION_TIMEOUT, |e| e.session_opened.is_some());
             return Err(CANCELLED_MESSAGE.into());
         }
         return Err("The scanner did not respond. Check that it is on and connected.".into());
