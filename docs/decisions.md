@@ -11,6 +11,7 @@ Dated decisions, with who made them. Newest last.
 - 2026-11-21 Nova: security review done (SECURITY_REVIEW.md). Each scan has a 4 GB total memory cap, about 150 color or 450 gray pages at 300 DPI; it can be raised if needed.
 - 2026-11-21 Nova: `list` gives each device 8 s to answer (15 s for enumeration) and merges duplicate entries for one physical scanner. This fixes an intermittent hang caused by HP's vendor WIA driver.
 
+- 2026-11-21 Mike: if the macOS backend fails its first real-hardware test, release the Windows version anyway and ship macOS separately when it's ready. Linux (SANE, loaded at run time) is being added at Quin's request for Paperback.
 - 2026-11-21 Quin Gillespie (Paperback), relayed by Mike: SANE support lives in pagescan, not in Paperback's wrapper crate, so other pagescan users get Linux too. Load it at run time. Report "SANE missing" separately from "no scanners found": a distinct error kind in the library and a distinct JSON code in the CLI, documented in docs/protocol.md.
 - 2026-11-21 Nova: added `scan_with_pages` (per-page callback) for Paperback; the CLI contract is unchanged apart from the new optional `code` field.
 

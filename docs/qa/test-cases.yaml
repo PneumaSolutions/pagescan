@@ -28,7 +28,7 @@ components:
   - {slug: listing, name: Listing, description: "pagescan list: discovery, sources, deadlines, duplicates."}
   - {slug: scanning, name: Scanning, description: "Flatbed, feeder, duplex, DPI, color, sources, both platforms."}
   - {slug: output, name: Output files, description: "PNG, JPEG, PDF, naming, never overwrite, partial saves."}
-  - {slug: robustness, name: Cancel, timeouts and limits, description: "Cancel, timeout, hung drivers, watchdog, memory caps."}
+  - {slug: robustness, name: "Cancel, timeouts and limits", description: "Cancel, timeout, hung drivers, watchdog, memory caps."}
   - {slug: macos, name: macOS, description: "ImageCaptureCore backend, permissions, temp folder, universal binary."}
   - {slug: library, name: Rust library, description: "Library API from README."}
   - {slug: release, name: Release and signing, description: "Artifacts, checksums, Authenticode, Developer ID, notarization."}
