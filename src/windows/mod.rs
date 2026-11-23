@@ -798,6 +798,12 @@ pub fn scan(
             delivery.hand_over(first, fresh);
         }
     };
+    // A panic in the caller's `on_page` or `progress` leaves this scan behind: stop the driver and count its thread
+    // as given up on, or it waits for room for the rest of the process and the device stays busy.
+    let _unwind = StopOnUnwind {
+        stop: &stop,
+        link: &link,
+    };
     let mut abandoned = None;
     let result = match worker {
         Err(e) => Err(error(format!("Could not start the scan thread: {e}"))),
@@ -869,6 +875,21 @@ pub fn scan(
     }
 }
 
+/// Stops a scan the caller is unwinding out of.
+struct StopOnUnwind<'a> {
+    stop: &'a AtomicBool,
+    link: &'a Link,
+}
+
+impl Drop for StopOnUnwind<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.stop.store(true, Ordering::Release);
+            self.link.abandon();
+        }
+    }
+}
+
 /// On the scan thread, in its own COM apartment: the whole transfer.
 fn run(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> Result<()> {
     let _apartment = Apartment::enter()?;
@@ -934,6 +955,31 @@ pub(crate) fn explain(e: &Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panic_in_the_callers_code_stops_the_driver() {
+        let stop = AtomicBool::new(false);
+        let link = Link::default();
+        {
+            let _unwind = StopOnUnwind {
+                stop: &stop,
+                link: &link,
+            };
+        }
+        assert!(
+            !stop.load(Ordering::Acquire),
+            "a scan that returns normally isn't stopped"
+        );
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _unwind = StopOnUnwind {
+                stop: &stop,
+                link: &link,
+            };
+            panic!("on_page failed");
+        }));
+        assert!(caught.is_err());
+        assert!(stop.load(Ordering::Acquire), "the driver is told to stop");
+    }
     use std::time::Duration;
 
     #[test]
