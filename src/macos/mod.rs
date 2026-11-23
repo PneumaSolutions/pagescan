@@ -694,18 +694,20 @@ fn sources_of(delegate: &Delegate, scanner: &ICScannerDevice) -> Result<Vec<Sour
 /// [`MAIN_THREAD_START`] with an error.
 pub fn devices() -> Result<Vec<Device>, ScanError> {
     if MainThreadMarker::new().is_some() {
-        return devices_on_main_thread();
+        return devices_on_main_thread(false);
     }
-    main_hop::run_via(
-        post_to_main_thread,
-        MAIN_THREAD_START,
-        devices_on_main_thread,
-    )?
+    // The app's own event loop is waiting on this listing, so its windows are kept answering meanwhile, a
+    // "looking for scanners" window's Cancel button among them.
+    main_hop::run_via(post_to_main_thread, MAIN_THREAD_START, || {
+        devices_on_main_thread(true)
+    })?
 }
 
-fn devices_on_main_thread() -> Result<Vec<Device>, ScanError> {
+fn devices_on_main_thread(app_events: bool) -> Result<Vec<Device>, ScanError> {
     let mtm = main_thread()?;
     let _busy = Busy::start()?;
+    // Only once this listing holds Busy, so one refused while a scan runs can't switch that scan's events off.
+    let _events = AppEvents::start(app_events);
     let delegate = Delegate::new(mtm);
     let browser = browse(&delegate, None);
     let scanners = delegate.events().devices.clone();

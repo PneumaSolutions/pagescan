@@ -287,6 +287,11 @@ pub enum Progress {
 }
 
 /// List scanners and their sources.
+///
+/// On macOS, called from a thread other than the main one, the listing runs on
+/// the main thread, and the app's pending events are dispatched while it does,
+/// as [`ScanOptions::app_events`] does for a scan, so the app's windows keep
+/// answering. The same care applies to its handlers then.
 pub fn list_scanners() -> Result<Vec<Device>, ScanError> {
     #[cfg(windows)]
     {
