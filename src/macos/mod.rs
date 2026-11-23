@@ -164,6 +164,10 @@ struct Events {
     enumerated_local: bool,
     session_opened: Option<Result<(), String>>,
     session_closed: bool,
+    /// Why the scanner closed the session, if it said.
+    closed_error: Option<String>,
+    /// The scanner went away, so there's nothing left to tell to stop.
+    removed: bool,
     ready: bool,
     selected: Vec<(ICScannerFunctionalUnitType, Option<String>)>,
     pages: Vec<PathBuf>,
@@ -217,13 +221,17 @@ define_class!(
 
     unsafe impl ICDeviceDelegate for Delegate {
         #[unsafe(method(device:didCloseSessionWithError:))]
-        fn did_close_session(&self, _device: &ICDevice, _error: Option<&NSError>) {
-            self.ivars().borrow_mut().session_closed = true;
+        fn did_close_session(&self, _device: &ICDevice, error: Option<&NSError>) {
+            let mut events = self.ivars().borrow_mut();
+            events.session_closed = true;
+            events.closed_error = error.map(describe);
         }
 
         #[unsafe(method(didRemoveDevice:))]
         fn device_removed(&self, _device: &ICDevice) {
-            self.ivars().borrow_mut().device_error = Some("The scanner was disconnected.".into());
+            let mut events = self.ivars().borrow_mut();
+            events.removed = true;
+            events.device_error = Some("The scanner was disconnected.".into());
         }
 
         #[unsafe(method(device:didOpenSessionWithError:))]
@@ -503,6 +511,8 @@ fn open_session(delegate: &Delegate, scanner: &ICScannerDevice) -> Result<(), St
         let mut events = delegate.events();
         events.session_opened = None;
         events.session_closed = false;
+        events.closed_error = None;
+        events.removed = false;
         events.ready = false;
         events.selected.clear();
         events.device_error = None;
@@ -862,12 +872,21 @@ fn run_scan(
             activity.touch();
             progress(Progress::Percent(percent));
         }
-        let (files, completed, device_error) = {
+        let (files, completed, ended, gone) = {
             let events = delegate.events();
+            // A scanner that closes the session mid-scan, as a network scanner that drops off may, sends nothing
+            // else, so the scan would otherwise wait out the whole timeout.
+            let closed = events.session_closed.then(|| {
+                events
+                    .closed_error
+                    .clone()
+                    .unwrap_or_else(|| "The scanner ended the scan.".into())
+            });
             (
                 events.pages.clone(),
                 events.completed.clone(),
-                events.device_error.clone(),
+                events.device_error.clone().or(closed),
+                events.removed || events.session_closed,
             )
         };
         let pages = files.len();
@@ -894,7 +913,15 @@ fn run_scan(
                 (None, None) => Ok(()),
             };
         }
-        if let Some(error) = device_error {
+        if let Some(error) = ended {
+            // A cancel or timeout already under way is why the scan ended, whatever the driver says next.
+            if let Some((reason, _)) = stop {
+                return Err(reason);
+            }
+            // A scanner still there is told to stop, or a feeder keeps pulling paper into a folder about to go.
+            if !gone {
+                stop_scanner(delegate, scanner);
+            }
             return Err(error);
         }
         match &stop {
