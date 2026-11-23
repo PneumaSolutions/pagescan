@@ -71,7 +71,8 @@ fn main() -> ExitCode {
 
 /// Exit at once, after the result has been printed and flushed, without
 /// waiting for or cleaning up after a thread that is stuck in a scanner
-/// driver. On Windows, TerminateProcess skips DLL detach notifications,
+/// driver. On Windows, TerminateProcess skips DLL detach notifications, and
+/// elsewhere `_exit` skips atexit handlers and library destructors, either of
 /// which could otherwise wait on state the stuck thread holds.
 fn exit_now(code: u8) -> ! {
     let _ = std::io::stderr().flush();
@@ -80,6 +81,16 @@ fn exit_now(code: u8) -> ! {
         use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
         let _ = TerminateProcess(GetCurrentProcess(), u32::from(code));
     }
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn _exit(status: std::ffi::c_int) -> !;
+        }
+        let _ = std::io::stdout().flush();
+        // SAFETY: `_exit` is in the C library every Unix program links, and ends the process at once.
+        unsafe { _exit(std::ffi::c_int::from(code)) }
+    }
+    #[cfg(not(unix))]
     std::process::exit(i32::from(code))
 }
 
@@ -275,7 +286,7 @@ fn start_watchdog(
                     "hresult": null,
                     "code": null,
                 }));
-                std::process::exit(1);
+                exit_now(1);
             }
         }
     });
