@@ -716,14 +716,21 @@ fn read_page(
             ffi::STATUS_GOOD => {
                 // Never trust the reported length beyond the buffer.
                 let length = usize::try_from(length).unwrap_or(0).min(buffer.len());
-                if data.len() as u64 + length as u64 > limit {
+                let room =
+                    usize::try_from(limit.saturating_sub(data.len() as u64)).unwrap_or(usize::MAX);
+                if length > room && layout.lines.is_none() {
                     return Err(ScanError::new(
                         "The scanner sent more data than the page can hold.",
                     ));
                 }
-                data.extend_from_slice(&buffer[..length]);
+                // A backend whose announced height was a little short: the page as announced is kept, and the
+                // extra lines are dropped rather than the whole page.
+                data.extend_from_slice(&buffer[..length.min(room)]);
                 if length > 0 {
                     activity.touch();
+                } else {
+                    // A backend that answers GOOD with nothing would otherwise be polled flat out.
+                    std::thread::sleep(Duration::from_millis(10));
                 }
                 if limit > 0 && layout.lines.is_some() {
                     let percent = (data.len() as u64 * 100 / limit) as i32;
