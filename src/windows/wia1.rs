@@ -294,6 +294,11 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
     }
     .into();
     loop {
+        // A cancel, timeout or abandon while waiting for room in the caller's queue must not start another sheet:
+        // the driver can feed one before its first callback could refuse it.
+        if let Some(stop) = stopped(&*state.lock().map_err(|e| error(e.to_string()))?) {
+            return Err(stop);
+        }
         if state.lock().map_err(|e| error(e.to_string()))?.total() >= crate::MAXIMUM_PAGES {
             return Err(error(format!(
                 "The scan reached {} pages.",
