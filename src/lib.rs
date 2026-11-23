@@ -276,6 +276,9 @@ pub enum Progress {
     Percent(i32),
     /// A page finished; the number is its 1-based position.
     PageDone(usize),
+    /// Data is arriving for a page whose size the scanner didn't give, so no
+    /// percent can be reported. Sent at most once a second while it lasts.
+    Receiving,
 }
 
 /// List scanners and their sources.

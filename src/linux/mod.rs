@@ -483,7 +483,7 @@ fn display_name(id: &str, vendor: &str, model: &str) -> String {
 enum Message {
     /// The scan holds the SANE lock, so a cancel from now on is meant for it.
     Started,
-    Percent(i32),
+    Progress(Progress),
     Page(DynamicImage),
     Done(Result<(), ScanError>),
 }
@@ -556,9 +556,9 @@ fn wait(
                 started = true;
                 activity.touch();
             }
-            Ok(Message::Percent(percent)) => {
+            Ok(Message::Progress(event)) => {
                 activity.touch();
-                progress(Progress::Percent(percent));
+                progress(event);
             }
             Ok(Message::Page(page)) => {
                 if let Err(e) = pages.accept(page, |n| progress(Progress::PageDone(n))) {
@@ -668,10 +668,8 @@ fn scan_thread(
             }
         }
         let page = read_page(&handle, activity, flag, &mut |event| {
-            if let Progress::Percent(percent) = event {
-                // Dropped rather than waited for if the caller is busy.
-                let _ = sender.try_send(Message::Percent(percent));
-            }
+            // Dropped rather than waited for if the caller is busy.
+            let _ = sender.try_send(Message::Progress(event));
         })?;
         let page = output::normalize(page, options.color);
         sender.send(Message::Page(page)).map_err(|_| gone())?;
@@ -705,6 +703,7 @@ fn read_page(
     let mut data: Vec<u8> = Vec::with_capacity(usize::try_from(limit.min(64 << 20)).unwrap_or(0));
     let mut buffer = vec![0u8; 256 * 1024];
     let mut last_percent = -1;
+    let mut last_receiving: Option<Instant> = None;
     loop {
         let mut length: SANE_Int = 0;
         // SAFETY: `buffer` has the length passed, and `length` is a valid
@@ -743,6 +742,13 @@ fn read_page(
                         last_percent = percent;
                         progress(Progress::Percent(percent.clamp(0, 100)));
                     }
+                } else if length > 0
+                    && last_receiving.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+                {
+                    // No percent without a height, but a caller timing the scan by its events (as the CLI's
+                    // watchdog does) must still see it's alive.
+                    last_receiving = Some(Instant::now());
+                    progress(Progress::Receiving);
                 }
             }
             ffi::STATUS_EOF => break,
