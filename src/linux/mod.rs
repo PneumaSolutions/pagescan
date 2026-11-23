@@ -405,9 +405,28 @@ fn source_names(handle: &Handle) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The value of an "adf-mode" option that makes the feeder scan both sides. Epson's backends (epson2, epsonds) offer
+/// duplex this way, with one feeder source, rather than as a source of its own. Not tried on such a scanner yet.
+fn duplex_mode(handle: &Handle) -> Option<String> {
+    handle
+        .find("adf-mode")
+        .filter(|(_, info)| info.kind == ffi::TYPE_STRING)
+        .and_then(|(_, info)| {
+            info.strings
+                .into_iter()
+                .find(|value| value.eq_ignore_ascii_case("duplex"))
+        })
+}
+
 fn device_sources(session: &Session, name: &str) -> Result<Vec<Source>, ScanError> {
     let handle = Handle::open(session, name)?;
-    Ok(sources::sources(&source_names(&handle)))
+    let mut sources = sources::sources(&source_names(&handle));
+    if duplex_mode(&handle).is_some() {
+        for source in sources.iter_mut().filter(|s| s.kind == SourceKind::Feeder) {
+            source.duplex = true;
+        }
+    }
+    Ok(sources)
 }
 
 pub fn devices() -> Result<Vec<Device>, ScanError> {
@@ -773,9 +792,27 @@ fn read_page(
 /// Apply the source, color, resolution and scan area. Returns whether the
 /// chosen source is a feeder.
 fn configure(handle: &Handle, options: &ScanOptions, names: &[String]) -> Result<bool, ScanError> {
-    let chosen = sources::choose(names, &options.source, options.duplex).map_err(ScanError::new)?;
+    let by_option = options.duplex.then(|| duplex_mode(handle)).flatten();
+    let (chosen, set_duplex) = match (
+        sources::choose(names, &options.source, options.duplex),
+        by_option,
+    ) {
+        (Ok(chosen), _) => (chosen, None),
+        // No source scans both sides, but the feeder does with its "adf-mode" option set.
+        (Err(e), Some(value)) => {
+            let chosen = sources::choose(names, &options.source, false).map_err(ScanError::new)?;
+            if chosen.kind != SourceKind::Feeder {
+                return Err(ScanError::new(e));
+            }
+            (chosen, Some(value))
+        }
+        (Err(e), None) => return Err(ScanError::new(e)),
+    };
     if let Some(name) = &chosen.name {
         handle.set_string("source", name)?;
+    }
+    if let Some(value) = &set_duplex {
+        handle.set_string("adf-mode", value)?;
     }
     set_mode(handle, options.color);
     set_resolution(handle, options.dpi)?;
