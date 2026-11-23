@@ -124,7 +124,11 @@ extern "C" fn run_posted_job(context: *mut std::ffi::c_void) {
     // SAFETY: `context` is the `Box<Job>` leaked by `post_to_main_thread`,
     // and libdispatch calls this exactly once per block.
     let job = unsafe { Box::from_raw(context.cast::<main_hop::Job>()) };
-    (*job)();
+    // A panic must not unwind out of this C callback, which would abort the process. Caught, the job's result never
+    // arrives and the waiting caller gets an error instead.
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+        crate::debug("listing scanners on the main thread panicked");
+    }
 }
 
 /// Queue `job` on the main dispatch queue, which the main run loop (the one
@@ -1052,6 +1056,18 @@ mod tests {
 
     /// Tests of the flag share the process-wide current flag.
     static FLAG_TESTS: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_panicking_listing_on_the_main_thread_is_an_error_not_an_abort() {
+        // Runs the job as libdispatch would, through the same C callback.
+        let post = |job: main_hop::Job| {
+            let context = Box::into_raw(Box::new(job)).cast::<std::ffi::c_void>();
+            run_posted_job(context);
+        };
+        let result: Result<(), ScanError> =
+            main_hop::run_via(post, Duration::from_secs(1), || panic!("listing bug"));
+        assert!(result.is_err());
+    }
 
     #[test]
     fn cancel_reaches_only_the_current_scan() {
