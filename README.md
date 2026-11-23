@@ -1,6 +1,6 @@
 # pagescan
 
-Scan pages from flatbed and document-feeder scanners on Windows and macOS,
+Scan pages from flatbed and document-feeder scanners on Windows, macOS and Linux,
 from the command line or as a Rust library.
 
 `pagescan` is a single small executable with no runtime dependencies. Every
@@ -14,6 +14,9 @@ needs to get pages off a scanner.
   work. No .NET, TWAIN or extra drivers beyond the scanner's own.
 - **macOS:** ImageCaptureCore, the framework behind Image Capture and
   Preview. It covers USB, shared and Bonjour (network/AirScan) scanners.
+- **Linux:** SANE, loaded at run time (no build-time dependency). Any SANE
+  backend works, including sane-airscan for driverless network scanners.
+  Without SANE installed, errors carry the code `sane_missing`.
 - **Output:** PNG, JPEG, or a single image PDF. Color or gray, 50 to 1200 DPI.
 
 ## Status
@@ -23,6 +26,7 @@ needs to get pages off a scanner.
 | Windows x64 | Yes | Yes: an HP Color LaserJet Pro MFP 3301 over eSCL (network), through both WIA 2.0 and WIA 1.0. `list`, plus flatbed scans in gray and color PNG and gray PDF at 300 DPI. |
 | Windows arm64 | Configured in CI (not yet run) | No |
 | macOS (Apple silicon and Intel) | Type-checks | **No. The macOS backend has not been run on a Mac or a scanner yet.** |
+| Linux (x64, arm64) | Yes | SANE's virtual `test` scanner (flatbed, 10-sheet feeder) and a simulated eSCL network scanner through sane-airscan (flatbed, duplex feeder), in CI and on arm64. Not yet on a real scanner. |
 
 Not yet tested anywhere: document feeders, duplex scanning, cancelling a
 scan in progress, and USB scanners. See [QA checklist](#qa-checklist). Bug
@@ -191,14 +195,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 `scan` returns decoded `image::DynamicImage` pages, so you can process them
-in memory without saving. `pagescan::cancel()` stops a running scan from
-any thread.
+in memory without saving. `scan_with_pages` streams instead: each page goes to a
+callback, by value, as soon as it is decoded, and is not kept in the
+outcome, for programs that show or read pages while a feeder is still
+running; the memory cap then counts only pages not yet handed over. On
+Linux and macOS a streaming scan holds one page at a time; on Windows the
+driver waits once two decoded pages are waiting for the callback, so a slow
+callback slows the scanner instead of filling memory. `pagescan::cancel()`
+stops a running scan from any thread.
+
+The timeout is an inactivity timeout: a scan times out when the driver has
+delivered nothing for `timeout`, not when the whole run has lasted that
+long. Time spent in your `on_page` callback does not count.
+
+Timeouts and hung drivers: on Windows and Linux the driver runs on a thread
+of its own. If it has not stopped 30 seconds after the timeout or a cancel,
+`scan` returns the pages it has with an error, and leaves that thread
+behind (`stuck_driver_threads()` counts such threads). On Linux a later
+scan or `list` then waits about 10 seconds for SANE and fails with an error
+saying an earlier scan is still waiting for the driver.
 
 Threading: on Windows the library runs each operation on its own thread
 with its own COM apartment, so you can call it from any thread. On macOS,
-call `list_scanners` and `scan` **from the main thread**. ImageCaptureCore
-delivers its callbacks there, and the library runs the main run loop while
-it waits. Calling them from another thread returns an error.
+call `scan` **from the main thread**. ImageCaptureCore delivers its
+callbacks there, with no way to choose another thread, and the library runs
+the main run loop while it waits. Calling `scan` from another thread
+returns an error. `list_scanners` may be called from any thread: off the
+main thread it posts the work to the main thread and waits, so the main
+thread must be running its run loop (any AppKit app does). If the main
+thread never takes the job (for example, it is blocked waiting for your
+call), `list_scanners` fails after 20 seconds with an error rather than
+deadlocking; never block the main thread on `list_scanners`. Running the run loop does not dispatch a
+GUI app's window events, so a GUI app should set `ScanOptions::app_events`:
+pending AppKit events are then dispatched while the scan waits, so the app
+responds and its Stop button can call `cancel()` (its handlers must not
+start another scan meanwhile).
 
 ## Troubleshooting
 
@@ -237,6 +268,20 @@ try.
 Builds from CI are ad-hoc signed, not notarized. After checking where the
 file came from, remove the quarantine flag with
 `xattr -d com.apple.quarantine pagescan`, or build from source.
+
+**Linux: "Scanning needs SANE".** Install SANE: `sudo apt install libsane1
+sane-utils sane-airscan` (Debian, Ubuntu), `sudo dnf install sane-backends
+sane-airscan` (Fedora). `scanimage -L` should then list the scanner; if it
+does not, pagescan will not see it either. The error has the code
+`sane_missing` in JSON and `ErrorKind::SaneMissing` in the library.
+
+**Linux: threading.** SANE is not reentrant, so the library runs one SANE
+operation at a time (others wait, for at most about 10 seconds). Listing
+runs on the calling thread; a scan runs on a thread of its own and hands
+pages to the calling thread one at a time. `cancel()` may be called from
+any thread: it sets a flag that the scan thread checks between reads (it
+then calls `sane_cancel` itself); `sane_cancel` is called from another
+thread only if the scan has not stopped 5 seconds later.
 
 **macOS: source IDs.** On macOS, source IDs are always `flatbed` and
 `feeder`.

@@ -8,7 +8,7 @@ use crate::{
     Progress, ScanOptions, Source, SourceChoice, SourceKind,
     wia::{
         CaptureState, add_page, configure_image, decode_bmp, error, guid, number, set_number,
-        stopped, text, write_number,
+        stopped, text, wait_for_room, write_number,
     },
 };
 use std::sync::{Arc, Mutex};
@@ -191,6 +191,7 @@ impl IWiaDataCallback_Impl for Callback_Impl {
             // S_FALSE asks WIA to stop the transfer.
             return Err(Error::from_hresult(HRESULT(1)));
         }
+        state.activity.touch();
         if message as u32 == IT_MSG_STATUS {
             let _ = state
                 .progress
@@ -293,7 +294,12 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
     }
     .into();
     loop {
-        if state.lock().map_err(|e| error(e.to_string()))?.pages.len() >= crate::MAXIMUM_PAGES {
+        // A cancel, timeout or abandon while waiting for room in the caller's queue must not start another sheet:
+        // the driver can feed one before its first callback could refuse it.
+        if let Some(stop) = stopped(&*state.lock().map_err(|e| error(e.to_string()))?) {
+            return Err(stop);
+        }
+        if state.lock().map_err(|e| error(e.to_string()))?.total() >= crate::MAXIMUM_PAGES {
             return Err(error(format!(
                 "The scan reached {} pages.",
                 crate::MAXIMUM_PAGES
@@ -322,18 +328,26 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
                     return Err(stop);
                 }
                 // A feeder that runs out after some pages is done.
-                if feeder && e.code() == WIA_ERROR_PAPER_EMPTY && !state.pages.is_empty() {
+                if feeder && e.code() == WIA_ERROR_PAPER_EMPTY && state.total() > 0 {
                     return Ok(());
                 }
                 return Err(e);
             }
         };
-        let page = decode_bmp(&bytes)?;
+        // A transfer stopped by the callback (S_FALSE) comes back as success
+        // with a half-written file: report why it stopped, not a bad page.
+        let page = match decode_bmp(&bytes) {
+            Ok(page) => page,
+            Err(e) => {
+                let state = state.lock().map_err(|e| error(e.to_string()))?;
+                return Err(stopped(&state).unwrap_or(e));
+            }
+        };
         drop(bytes);
-        let mut state = state.lock().map_err(|e| error(e.to_string()))?;
-        add_page(&mut state, page)?;
+        add_page(&mut *state.lock().map_err(|e| error(e.to_string()))?, page)?;
         if !feeder {
             return Ok(());
         }
+        wait_for_room(state);
     }
 }

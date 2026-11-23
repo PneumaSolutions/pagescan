@@ -1,7 +1,7 @@
 # pagescan command-line protocol
 
 Version 1, as implemented by pagescan 0.1.0. The protocol is identical on
-Windows and macOS.
+Windows, macOS and Linux.
 
 ## General rules
 
@@ -28,6 +28,20 @@ Windows and macOS.
 `error` strings are complete sentences meant to be shown to, or read aloud
 to, the user ("The scanner is busy. Wait a few seconds and try again.").
 Their wording may change between versions; do not match on them.
+
+### Error codes
+
+Failures that a client may want to handle on its own carry a stable
+machine-readable `code` next to `error`. `code` is `null` for every other
+error and on success. Match on `code`, never on `error`.
+
+| `code` | Platforms | Meaning |
+| --- | --- | --- |
+| `"sane_missing"` | Linux | The SANE library (`libsane.so.1`) is not installed, so no scanner can be used. This is different from an empty `scanners` list, which means SANE works but found no scanner. Tell the user to install SANE (the `libsane1` or `sane-backends` package, plus `sane-airscan` for network scanners). |
+
+More codes may be added later; treat an unknown `code` like `null`. In the
+Rust library the same information is `ScanError::kind`
+(`ErrorKind::SaneMissing`, whose `code()` is `"sane_missing"`).
 
 ## `list`
 
@@ -56,10 +70,10 @@ Success:
 | Field | Type | Notes |
 | --- | --- | --- |
 | `scanners` | array | Empty when no scanner is found (not an error). |
-| `scanners[].id` | string | Pass to `scan --device`. Opaque; stable for a given device on a given machine. Windows: WIA device ID. macOS: ImageCaptureCore persistent ID (or UUID). |
+| `scanners[].id` | string | Pass to `scan --device`. Opaque; stable for a given device on a given machine. Windows: WIA device ID. macOS: ImageCaptureCore persistent ID (or UUID). Linux: the SANE device name (for example `airscan:e0:HP LaserJet` or `test:0`). |
 | `scanners[].name` | string | Human-readable name. |
 | `scanners[].sources` | array | Flatbed and feeder sources. Transparency units are not listed. Empty when `error` is present. |
-| `scanners[].sources[].id` | string | Pass to `scan --source`. Windows (WIA 2.0): the driver's item name. Windows (WIA 1.0) and macOS: `flatbed` or `feeder`. On every platform, `flatbed` and `feeder` are also accepted by `--source`. |
+| `scanners[].sources[].id` | string | Pass to `scan --source`. Windows (WIA 2.0): the driver's item name. Windows (WIA 1.0) and macOS: `flatbed` or `feeder`. Linux: the SANE backend's own source name (for example `Flatbed` or `ADF`), or `flatbed` for a device with no source setting. On every platform, `flatbed` and `feeder` are also accepted by `--source`. On Linux a backend's separate two-sided source (such as `ADF Duplex`) is not listed on its own: it marks the feeder `duplex` and is used for `--duplex`. Film and transparency sources are not listed. |
 | `scanners[].sources[].kind` | `"flatbed"` or `"feeder"` | |
 | `scanners[].sources[].duplex` | bool | Feeder can scan both sides. Always false for flatbeds. |
 | `scanners[].error` | string | Optional. Present only when this scanner's sources could not be read, including when its driver did not respond in time (see below). |
@@ -93,11 +107,16 @@ pick the scanner again from `list`.
 Failure (the device list itself could not be read):
 
 ```json
-{ "ok": false, "error": "string", "hresult": 2147500037 }
+{ "ok": false, "error": "string", "hresult": 2147500037, "code": null }
 ```
 
 `hresult` is the Windows HRESULT as an unsigned number, or `null`. It is
-always `null` on macOS.
+always `null` on macOS and Linux. `code` is described under
+[Error codes](#error-codes); on Linux without SANE, `list` fails with:
+
+```json
+{ "ok": false, "error": "Scanning needs SANE, which is not installed. ...", "hresult": null, "code": "sane_missing" }
+```
 
 ## `scan`
 
@@ -121,7 +140,8 @@ Result (success and scan failures have the same shape):
   "dpi": 300,
   "color": "gray",
   "error": null,
-  "hresult": null
+  "hresult": null,
+  "code": null
 }
 ```
 
@@ -134,7 +154,8 @@ Result (success and scan failures have the same shape):
 | `dpi` | number | As requested. The scanner is required to deliver exactly this; there is no fallback. |
 | `color` | `"color"` or `"gray"` | Pages are converted to this mode even if the driver ignores the setting. |
 | `error` | string or null | |
-| `hresult` | number or null | Windows HRESULT of the scanner error, if any. Always null on macOS. |
+| `hresult` | number or null | Windows HRESULT of the scanner error, if any. Always null on macOS and Linux. |
+| `code` | string or null | See [Error codes](#error-codes). |
 
 Argument errors (exit code 2) only have `ok` and `error`:
 
@@ -178,16 +199,30 @@ scan stops as soon as the scanner allows. Pages finished so far are saved
 and listed, and the result has `"ok": false` with an error saying the scan
 was cancelled. Closing stdin does not cancel.
 
+### Linux (SANE)
+
+On Linux, pagescan loads SANE (`libsane.so.1`) when it is first needed;
+nothing about SANE is needed at build time. Every SANE backend works,
+including `sane-airscan` for driverless network scanners. Without SANE,
+`list` and `scan` fail with `"code": "sane_missing"`. `--dpi` must be a
+value the backend lists, as on the other platforms. The whole scan bed is
+scanned (many backends default to a smaller area).
+
 ### Timeouts
 
-`--timeout` limits the whole scan. On macOS, finding the device takes up to
-10 seconds before scanning starts, and that time counts toward the timeout.
+`--timeout` is an inactivity timeout: the scan stops when the scanner has
+delivered nothing (page data, progress, a page) for that long. A long feeder
+run that keeps delivering pages is not cut off, however long it lasts. On
+macOS, finding the device takes up to 10 seconds before scanning starts.
 
-If the scanner driver stops responding completely, so that neither the
-timeout nor a cancel can take effect, the tool prints a failure result
-(`"ok": false`, `"files": []`) 60 seconds after the timeout, or 60 seconds
-after `cancel`, and exits with code 1. Pages captured before that point are
-lost in this case.
+If the scanner driver stops responding, so that neither the timeout nor a
+cancel can take effect, the scan gives up on it about 30 seconds after the
+timeout or `cancel` (on Windows and Linux): the result has `"ok": false`, an
+error saying the driver stopped responding, and the pages captured before
+that point, saved and listed as usual. If even that does not happen (macOS,
+or a save that never returns), the tool prints a failure result
+(`"ok": false`, `"files": []`) 60 seconds after the timeout has passed with
+no progress at all, or 60 seconds after `cancel`, and exits with code 1; pages captured are then lost.
 
 ### Limits
 

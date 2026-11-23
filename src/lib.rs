@@ -1,4 +1,4 @@
-//! Scan pages from flatbed and document-feeder scanners on Windows and macOS.
+//! Scan pages from flatbed and document-feeder scanners on Windows, macOS and Linux.
 //!
 //! The library has three parts:
 //!
@@ -8,8 +8,14 @@
 //!
 //! Backends: Windows uses WIA 2.0 with a WIA 1.0 fallback (`src/windows`).
 //! macOS uses ImageCaptureCore (`src/macos`); it is not yet tested on scanner
-//! hardware. On macOS, call [`list_scanners`] and [`scan`] from the main
-//! thread: they pump the main run loop while waiting for the scanner.
+//! hardware. Linux uses SANE (`src/linux`), loaded at run time, so there is
+//! no build-time dependency on it; when it is not installed, calls fail with
+//! [`ErrorKind::SaneMissing`]. On macOS, call [`scan`] from the main thread: it pumps the main
+//! run loop while waiting for the scanner. [`list_scanners`] may be called
+//! from any thread: off the main thread it posts the work to the main thread
+//! (which must be running its run loop, as any AppKit app does) and waits; if
+//! the main thread never takes it, for example because it is blocked waiting
+//! for the caller, the call fails after 20 seconds instead of deadlocking.
 //! On other platforms they return an error, but the image, PDF and output
 //! helpers (`src/common`) work everywhere.
 use serde::{Deserialize, Serialize};
@@ -19,6 +25,9 @@ mod common;
 #[cfg(target_os = "macos")]
 #[path = "macos/mod.rs"]
 mod ica;
+#[cfg(target_os = "linux")]
+#[path = "linux/mod.rs"]
+mod sane;
 #[cfg(windows)]
 #[path = "windows/mod.rs"]
 mod wia;
@@ -40,24 +49,22 @@ pub const MAXIMUM_PAGES: usize = 500;
 pub const MAXIMUM_SCAN_BYTES: u64 = 4_000_000_000;
 
 /// Print a diagnostic line on stderr when PAGESCAN_DEBUG is set.
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub(crate) fn debug(message: &str) {
     if std::env::var_os("PAGESCAN_DEBUG").is_some() {
         eprintln!("pagescan: {message}");
     }
 }
 
-/// The deadline for a scan that starts now. A huge timeout cannot overflow.
-#[cfg(any(windows, target_os = "macos"))]
-pub(crate) fn deadline(timeout: Duration) -> std::time::Instant {
-    let now = std::time::Instant::now();
-    now.checked_add(timeout)
-        .or_else(|| now.checked_add(Duration::from_secs(365 * 86_400)))
-        .unwrap_or(now)
-}
+/// The message when a saved device ID no longer matches a scanner. Device IDs
+/// can change (a USB bus address after a replug, a network address), so it
+/// says to look again; it does not name the CLI, which library callers lack.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) const NOT_FOUND: &str = "The scanner was not found. Check that it is switched on and connected, then look for scanners again: its ID may have changed.";
 
 /// A scanner.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[non_exhaustive]
 pub struct Device {
     pub id: String,
     pub name: String,
@@ -68,8 +75,21 @@ pub struct Device {
     pub error: Option<String>,
 }
 
+impl Device {
+    /// A scanner as [`list_scanners`] reports one, for tests of code that uses it.
+    pub fn new(id: impl Into<String>, name: impl Into<String>, sources: Vec<Source>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            sources,
+            error: None,
+        }
+    }
+}
+
 /// A paper source on a scanner.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[non_exhaustive]
 pub struct Source {
     /// Source ID; pass to [`ScanOptions::source`] as [`SourceChoice::Id`].
     /// On Windows (WIA 2.0) this is the driver's item name; for WIA 1.0
@@ -79,8 +99,20 @@ pub struct Source {
     pub duplex: bool,
 }
 
+impl Source {
+    /// A paper source as [`list_scanners`] reports one, for tests of code that uses it.
+    pub fn new(id: impl Into<String>, kind: SourceKind, duplex: bool) -> Self {
+        Self {
+            id: id.into(),
+            kind,
+            duplex,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum SourceKind {
     Flatbed,
     Feeder,
@@ -88,6 +120,7 @@ pub enum SourceKind {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum ColorMode {
     #[default]
     Color,
@@ -96,6 +129,7 @@ pub enum ColorMode {
 
 /// Which source to scan from.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum SourceChoice {
     /// The flatbed if the scanner has one, otherwise its first source.
     #[default]
@@ -107,6 +141,7 @@ pub enum SourceChoice {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ScanOptions {
     /// Device ID, as listed in [`Device::id`].
     pub device: String,
@@ -115,8 +150,24 @@ pub struct ScanOptions {
     pub color: ColorMode,
     /// Scan both sides (feeder only).
     pub duplex: bool,
-    /// Give up after this long.
+    /// An inactivity timeout: give up when the driver has delivered nothing
+    /// (page data, a progress event, a page) for this long. Time since the
+    /// scan started does not matter, and neither does time spent in the
+    /// caller's own page callback, so a long feeder run that keeps going is
+    /// never cut off. On Windows and Linux this holds even when the
+    /// driver stops responding: the scan returns the pages it has about 30
+    /// seconds after the timeout (or after [`cancel`]) and leaves the
+    /// driver's thread behind (see [`stuck_driver_threads`]). On macOS the
+    /// scanner is asked to stop, and the scan returns at most 15 seconds
+    /// later.
     pub timeout: Duration,
+    /// macOS only, for GUI apps that scan from their main thread: while the
+    /// scan waits for the scanner, also dispatch the app's pending AppKit
+    /// events, so its windows respond and a Stop button can call [`cancel`].
+    /// The app's event handlers then run during the scan, so it must keep
+    /// them from starting another scan. Ignored elsewhere, and by programs
+    /// without an `NSApplication`.
+    pub app_events: bool,
 }
 
 impl ScanOptions {
@@ -128,24 +179,67 @@ impl ScanOptions {
             color: ColorMode::Color,
             duplex: false,
             timeout: Duration::from_secs(900),
+            app_events: false,
         }
     }
 }
 
 /// The result of a scan. `pages` holds every completed page, even when
 /// `error` says the scan stopped early (for example, a paper jam in a feeder).
+/// After [`scan_with_pages`], `pages` is empty and `delivered` counts the
+/// pages handed to the callback.
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct ScanOutcome {
     pub pages: Vec<DynamicImage>,
+    /// Pages handed to [`scan_with_pages`]'s callback instead of kept here.
+    pub delivered: usize,
     pub error: Option<ScanError>,
 }
 
+impl ScanOutcome {
+    /// Pages scanned, kept or delivered.
+    pub fn page_count(&self) -> usize {
+        self.pages.len() + self.delivered
+    }
+}
+
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ScanError {
     pub message: String,
     /// The Windows HRESULT, when the error came from Windows or the driver.
-    /// Always `None` on macOS.
+    /// Always `None` on macOS and Linux.
     pub hresult: Option<u32>,
+    /// What kind of failure this is, for callers that react to some kinds
+    /// differently. Most errors are [`ErrorKind::Other`].
+    pub kind: ErrorKind,
+}
+
+/// Kinds of [`ScanError`] a caller may want to handle on its own. New kinds
+/// may be added; treat unknown ones as [`ErrorKind::Other`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// Any error without a kind of its own; the message says what happened.
+    #[default]
+    Other,
+    /// Linux: the SANE library (`libsane.so.1`) could not be loaded, so no
+    /// scanner can be used at all. This is not the same as "no scanners
+    /// found", which is an empty list. The fix is to install SANE (the
+    /// `libsane1` or `sane-backends` package).
+    SaneMissing,
+}
+
+impl ErrorKind {
+    /// The CLI's `code` for this kind, or `None` for [`ErrorKind::Other`].
+    pub fn code(self) -> Option<&'static str> {
+        match self {
+            Self::Other => None,
+            Self::SaneMissing => Some("sane_missing"),
+        }
+    }
 }
 
 impl ScanError {
@@ -153,7 +247,13 @@ impl ScanError {
         Self {
             message: message.into(),
             hresult: None,
+            kind: ErrorKind::Other,
         }
+    }
+
+    pub fn with_kind(mut self, kind: ErrorKind) -> Self {
+        self.kind = kind;
+        self
     }
 }
 impl fmt::Display for ScanError {
@@ -170,6 +270,7 @@ impl From<std::io::Error> for ScanError {
 
 /// Progress reported during a scan.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub enum Progress {
     /// Percent of the current page transferred (0 to 100).
     Percent(i32),
@@ -187,17 +288,54 @@ pub fn list_scanners() -> Result<Vec<Device>, ScanError> {
     {
         ica::devices()
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        sane::devices()
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         Err(unsupported())
     }
 }
 
 /// Scan pages. `progress` is called on the calling thread while the scan runs.
+/// Every page is kept in the returned [`ScanOutcome`].
 pub fn scan(options: &ScanOptions, progress: impl FnMut(Progress)) -> ScanOutcome {
+    scan_into(options, progress, None)
+}
+
+/// Scan pages, streaming them: each page is handed to `on_page`, by value,
+/// as soon as it is decoded, and is not kept. `on_page` gets the page's
+/// 1-based position and the page, already normalized to the requested color
+/// mode; it is called on the calling thread, in page order, after the
+/// matching [`Progress::PageDone`] (on Windows a page decoded while the
+/// caller was busy can be handed over right after the previous page's
+/// `PageDone`, before its own). The returned [`ScanOutcome`] has no `pages`
+/// (its [`ScanOutcome::delivered`] counts them) and only says how the scan
+/// ended, and [`MAXIMUM_SCAN_BYTES`] counts only pages not yet handed over.
+/// A long feeder run holds one page at a time on Linux and macOS; on Windows
+/// the driver waits once two decoded pages are waiting for `on_page`, so a
+/// slow `on_page` slows the scanner instead of filling memory.
+///
+/// On macOS a page is delivered once ImageCaptureCore has written its file;
+/// a page that fails to decode ends the scan with an error, as in [`scan`].
+pub fn scan_with_pages(
+    options: &ScanOptions,
+    progress: impl FnMut(Progress),
+    mut on_page: impl FnMut(usize, DynamicImage),
+) -> ScanOutcome {
+    scan_into(options, progress, Some(&mut on_page))
+}
+
+fn scan_into(
+    options: &ScanOptions,
+    progress: impl FnMut(Progress),
+    on_page: Option<common::delivery::OnPage<'_>>,
+) -> ScanOutcome {
     if !(resolution::MINIMUM_DPI..=resolution::MAXIMUM_DPI).contains(&options.dpi) {
         return ScanOutcome {
             pages: vec![],
+            delivered: 0,
             error: Some(ScanError::new(format!(
                 "DPI must be between {} and {}.",
                 resolution::MINIMUM_DPI,
@@ -207,49 +345,65 @@ pub fn scan(options: &ScanOptions, progress: impl FnMut(Progress)) -> ScanOutcom
     }
     #[cfg(windows)]
     {
-        wia::scan(options, progress)
+        wia::scan(options, progress, on_page)
     }
     #[cfg(target_os = "macos")]
     {
-        ica::scan(options, progress)
+        ica::scan(options, progress, on_page)
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     {
-        let _ = progress;
+        sane::scan(options, progress, on_page)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (progress, on_page);
         ScanOutcome {
             pages: vec![],
+            delivered: 0,
             error: Some(unsupported()),
         }
     }
 }
 
 /// Number of threads still blocked in a scanner driver after
-/// [`list_scanners`] gave up waiting for them (Windows only; always 0
-/// elsewhere). They share nothing with the caller, but they do not end on
-/// their own, so a program that is about to exit should not wait for them.
+/// [`list_scanners`] (Windows) or [`scan`] (Windows and Linux) gave up
+/// waiting for them; always 0 on macOS. They share nothing with the caller,
+/// but they may never end, so a program that is about to exit should not
+/// wait for them. On Linux, while one holds SANE, a new scan or listing
+/// waits about 10 seconds for it and then fails with an error saying so.
 pub fn stuck_driver_threads() -> usize {
     #[cfg(windows)]
     {
-        common::listing::running_threads()
+        common::listing::running_threads() + common::worker::abandoned_threads()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        common::worker::abandoned_threads()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         0
     }
 }
 
 /// Ask a running [`scan`] to stop. Pages finished so far are kept.
-/// Safe to call from any thread.
+/// Safe to call from any thread. Each scan has a stop flag of its own, made
+/// when [`scan`] is called, so a cancel reaches the scan most recently started
+/// however early it comes, and a cancel sent between scans reaches neither. A driver that ignores it is given
+/// up on, as described under [`ScanOptions::timeout`].
 pub fn cancel() {
     #[cfg(windows)]
     wia::cancel();
     #[cfg(target_os = "macos")]
     ica::cancel();
+    #[cfg(target_os = "linux")]
+    sane::cancel();
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn unsupported() -> ScanError {
-    ScanError::new("Scanning requires Windows or macOS.")
+    ScanError::new("Scanning requires Windows, macOS or Linux.")
 }
 
 #[cfg(test)]
@@ -262,6 +416,17 @@ mod tests {
         options.dpi = 10;
         let outcome = scan(&options, |_| {});
         assert!(outcome.error.unwrap().message.contains("between"));
+    }
+
+    #[test]
+    fn error_kind_codes_are_stable() {
+        assert_eq!(ErrorKind::Other.code(), None);
+        assert_eq!(ErrorKind::SaneMissing.code(), Some("sane_missing"));
+        assert_eq!(ScanError::new("x").kind, ErrorKind::Other);
+        assert_eq!(
+            ScanError::new("x").with_kind(ErrorKind::SaneMissing).kind,
+            ErrorKind::SaneMissing
+        );
     }
 
     #[test]

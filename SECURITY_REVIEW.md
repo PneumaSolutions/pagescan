@@ -4,7 +4,8 @@ Date: 2026-11-21. Reviewer: Nova (Claude), for Pneuma Solutions, before
 team QA and open-source release.
 
 Scope: all of `src/` (CLI, library, common code, Windows WIA 2.0 and 1.0
-backends, macOS ImageCaptureCore backend), `Cargo.toml` and `Cargo.lock`,
+backends, macOS ImageCaptureCore backend; the Linux SANE backend was added
+later and reviewed in finding 24), `Cargo.toml` and `Cargo.lock`,
 the GitHub Actions workflows, and `SECURITY.md`. Method: manual code review,
 plus `cargo audit`, `cargo deny check`, Linux tests, and clippy for the
 Windows and macOS targets. The Windows and macOS code was reviewed and
@@ -45,6 +46,8 @@ No High findings. Apart from finding 17 (a dangling delegate after a panic), no 
 | 21 | Info | Release binaries are not code-signed, notarized or attested | Decision |
 | 22 | Medium | `list` hung while one device's driver never answered | Fixed (follow-up, see below) |
 | 23 | Info | A library caller that calls `list_scanners` repeatedly with a permanently hung driver leaks one thread per call | Open |
+| 24 | Info | Linux SANE backend (run-time `dlopen` FFI): reviewed, see below | Reviewed |
+| 25 | Info | Linux: a SANE backend that hangs inside `sane_read` or `sane_get_devices` blocks the calling thread | Open |
 
 ## Findings and fixes
 
@@ -313,6 +316,68 @@ own COM apartment, with an 8 s shared deadline. Checked for the new code:
   container ID with another (or, without container IDs, an identical name
   with a non-eSCL device), so different scanners are not merged. Tests:
   `different_scanners_are_never_merged` and the other `listing` tests.
+
+## Follow-up: 24. Linux SANE backend (`src/linux`)
+
+Added 2026-11-21. Scope: `ffi.rs`, `mod.rs`, `frame.rs`, `sources.rs`.
+
+- **Library loading.** Only `libsane.so.1`, then `libsane.so`, by soname
+  through the dynamic linker's normal search. No path comes from the
+  scanner, the command line or a pagescan-specific environment variable
+  (an environment that can set `LD_LIBRARY_PATH` or `LD_PRELOAD` already
+  controls the process). A library is only accepted if all eleven SANE
+  entry points resolve. The library is never unloaded, so function
+  pointers copied out of it stay valid for the life of the process, and
+  backend threads that outlive `sane_exit` (sane-airscan) never run
+  unmapped code. Failure to load is `ErrorKind::SaneMissing`, not a panic.
+  Test: `ffi::tests::a_missing_library_is_reported_as_sane_missing`,
+  `a_library_without_sane_symbols_is_not_accepted`; CI runs the CLI on a
+  runner without SANE and expects `"code":"sane_missing"`.
+- **Declarations.** Types follow `sane/sane.h` 1.0 (`SANE_Word`/`Int`/
+  `Bool` are C `int`, enums are `int`, `#[repr(C)]` structs and the
+  constraint union). The union member read is always the one
+  `constraint_type` names.
+- **Concurrency.** SANE is not reentrant. All calls but `sane_cancel` run
+  under one global lock from `sane_init` to `sane_exit`. `sane_cancel`,
+  which the SANE standard allows asynchronously, is called by `cancel()`
+  under a second lock that `close` also takes, and the handle is removed
+  before `sane_close`, so it is never used after close.
+- **Data from the backend is untrusted.** Strings are copied with a
+  4096-byte limit and lossy UTF-8; null pointers give empty values. Lists
+  (devices, sources, resolutions) are capped (256 entries) and option
+  counts at 1000. A negative word-list count gives an empty list. Option
+  value buffers are sized from the descriptor (clamped) and never smaller
+  than what is written into them.
+- **Frames.** `sane_get_parameters` is validated before any allocation:
+  known format and depth only, positive width and line length, a line long
+  enough for its width, and the existing page pixel (250 MP) and byte
+  (1 GB) limits, also for frames of unknown height. `sane_read`'s reported
+  length is clamped to the buffer, and data past the frame's limit stops
+  the scan. Short frames keep only whole lines. Tests in
+  `frame::tests` (hostile parameters, padding, 1/8/16-bit).
+- **Memory across pages.** Each page goes through `decode::check_total`
+  and the 500-page limit, as on the other platforms.
+- **Test-only network code.** `tests/escl/fake_escl.py`, a simulated eSCL
+  scanner used by CI, listens on 127.0.0.1 only and is not part of the
+  crate or the binary.
+- **No network access by pagescan itself.** Network backends
+  (sane-airscan, vendor backends) talk to scanners on their own, as
+  configured by the system.
+
+### 25. Info: a hung SANE backend blocks the caller
+
+The SANE backend runs on the calling thread. A backend that never returns
+from `sane_read` or `sane_get_devices` blocks that thread; `cancel()`
+calls `sane_cancel`, which unblocks well-behaved backends. The CLI's
+watchdog still prints a result and exits 60 s after the timeout. A
+library caller should run `scan` off its UI thread (Paperback does).
+
+Resolved 2026-11-21 (second independent review): a scan now runs on a
+thread of its own and the caller gives up on it 30 s after the timeout or
+a cancel, keeping the pages so far. `cancel()` only sets a flag; the scan
+thread calls `sane_cancel` itself between reads, and the cross-thread call
+is a fallback after 5 s. Listing still runs on the calling thread, and an
+operation waits at most 10 s for SANE held by a stuck scan.
 
 ## Open items
 
