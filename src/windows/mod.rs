@@ -481,7 +481,8 @@ pub(crate) struct CaptureState {
     /// Pages already handed to a streaming caller, which count toward the
     /// page limit and numbering but not toward the memory limit.
     pub(crate) taken: usize,
-    stream: Option<PageBuffer>,
+    /// The stream handed to the driver for the page in progress, kept so an unwritten one can be handed back.
+    stream: Option<(stream::SharedStream, PageBuffer)>,
     /// Why a WIA 2.0 callback stopped the transfer. The callbacks run on a
     /// COM thread, so the message in the returned error does not reach the
     /// caller of `Download`; keep it here instead.
@@ -542,7 +543,7 @@ impl CaptureState {
     pub(crate) fn has_partial_page(&self) -> bool {
         self.stream
             .as_ref()
-            .is_some_and(|buffer| buffer.lock().map_or(true, |b| !b.get_ref().is_empty()))
+            .is_some_and(|(_, buffer)| buffer.lock().map_or(true, |b| b.written))
     }
 
     /// Pages captured so far, held or handed over.
@@ -572,16 +573,19 @@ pub(crate) fn add_page(state: &mut CaptureState, page: DynamicImage) -> Result<(
 }
 
 fn finish_page(state: &mut CaptureState) -> Result<()> {
-    let Some(buffer) = state.stream.take() else {
+    let Some((_, buffer)) = state.stream.take() else {
         return Ok(());
     };
     let page = {
-        let buffer = buffer.lock().map_err(io_error)?;
-        if buffer.get_ref().is_empty() {
+        let mut buffer = buffer.lock().map_err(io_error)?;
+        if !buffer.written {
             // Nothing was written: not a page.
             return Ok(());
         }
-        decode_bmp(buffer.get_ref())?
+        // Taken out, so the raw page is freed once decoded rather than when the driver releases its stream.
+        let bytes = std::mem::take(buffer.bytes.get_mut());
+        drop(buffer);
+        decode_bmp(&bytes)?
     };
     add_page(state, page)
 }
@@ -668,8 +672,13 @@ impl Callback_Impl {
             return Err(remember(&mut state, e));
         }
         state.activity.touch();
+        // A driver may ask for streams ahead, then write to the first; handing back the one not yet written keeps
+        // its data instead of losing it to a buffer nobody reads.
+        if let Some((stream, _)) = &state.stream {
+            return Ok(stream.0.clone());
+        }
         let (stream, buffer) = stream::create();
-        state.stream = Some(buffer);
+        state.stream = Some((stream::SharedStream(stream.clone()), buffer));
         Ok(stream)
     }
 }
@@ -1018,6 +1027,59 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_asked_for_ahead_keeps_its_data_and_a_sized_but_unwritten_one_is_no_page() {
+        let (sender, _receiver) = mpsc::channel();
+        let state = Arc::new(Mutex::new(CaptureState {
+            pages: vec![],
+            taken: 0,
+            stream: None,
+            failure: None,
+            activity: Activity::new(Duration::from_secs(5)),
+            timed_out: AtomicBool::new(false),
+            stop: Arc::default(),
+            color: ColorMode::Gray,
+            progress: sender,
+            streaming: false,
+        }));
+        let callback: IWiaTransferCallback = Callback {
+            state: state.clone(),
+        }
+        .into();
+        // Sized but never written, as some drivers do before they find the tray empty.
+        let sized = unsafe { callback.GetNextStream(0, &BSTR::new(), &BSTR::new()) }.unwrap();
+        unsafe { sized.SetSize(4096) }.unwrap();
+        assert!(!state.lock().unwrap().has_partial_page());
+        // Asked for twice, then written to the first.
+        let second = unsafe { callback.GetNextStream(0, &BSTR::new(), &BSTR::new()) }.unwrap();
+        assert_eq!(sized, second, "the unwritten stream is handed back");
+        let mut bmp = std::io::Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(2, 3)
+            .write_to(&mut bmp, image::ImageFormat::Bmp)
+            .unwrap();
+        unsafe { sized.SetSize(0) }.unwrap();
+        unsafe {
+            sized
+                .Write(
+                    bmp.get_ref().as_ptr().cast(),
+                    bmp.get_ref().len() as u32,
+                    None,
+                )
+                .ok()
+                .unwrap();
+        }
+        let end = WiaTransferParams {
+            lMessage: WIA_TRANSFER_MSG_END_OF_STREAM as i32,
+            ..Default::default()
+        };
+        unsafe { callback.TransferCallback(0, &end) }.unwrap();
+        assert_eq!(
+            state.lock().unwrap().pages.len(),
+            1,
+            "the page written to the first stream arrives"
+        );
+    }
+
+    #[test]
     fn callback_collects_ordered_pages_and_rejects_partial_page() {
         let (sender, receiver) = mpsc::channel();
         let state = Arc::new(Mutex::new(CaptureState {
@@ -1057,7 +1119,7 @@ mod tests {
                     .unwrap();
             }
             // Part of a page is written: asking for another stream now is
-            // refused (an unwritten stream, by contrast, is replaced).
+            // refused (an unwritten stream, by contrast, is handed back).
             assert!(unsafe { callback.GetNextStream(0, &BSTR::new(), &BSTR::new()) }.is_err());
             unsafe { callback.TransferCallback(0, &end) }.unwrap();
         }

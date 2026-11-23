@@ -11,7 +11,24 @@ use windows::{
     core::{Error, HRESULT, Ref, Result, implement},
 };
 
-pub type PageBuffer = Arc<Mutex<Cursor<Vec<u8>>>>;
+/// What a driver wrote into one stream.
+#[derive(Default)]
+pub struct Page {
+    pub bytes: Cursor<Vec<u8>>,
+    /// Set by `Write` only: a driver may size a stream with `SetSize` before writing, and an empty tray must not look
+    /// like a partial page.
+    pub written: bool,
+}
+
+pub type PageBuffer = Arc<Mutex<Page>>;
+
+/// A stream from [`create`], which may be kept in state shared with other threads.
+#[derive(Clone)]
+pub struct SharedStream(pub IStream);
+
+// SAFETY: the stream is a `BoundedStream`, a Rust object whose only state is behind a mutex and which has no tie to
+// the apartment it was made in, so it can be used, and released, from any thread.
+unsafe impl Send for SharedStream {}
 fn invalid() -> Error {
     Error::new(
         HRESULT(0x80070057u32 as i32),
@@ -25,7 +42,7 @@ struct BoundedStream {
 }
 
 pub fn create() -> (IStream, PageBuffer) {
-    let buffer = Arc::new(Mutex::new(Cursor::new(Vec::new())));
+    let buffer = PageBuffer::default();
     (
         BoundedStream {
             buffer: buffer.clone(),
@@ -52,7 +69,7 @@ impl ISequentialStream_Impl for BoundedStream_Impl {
             return invalid().code();
         };
         let target = unsafe { std::slice::from_raw_parts_mut(pv.cast::<u8>(), count as usize) };
-        match buffer.read(target) {
+        match buffer.bytes.read(target) {
             Ok(actual) => {
                 if !read.is_null() {
                     unsafe {
@@ -79,13 +96,14 @@ impl ISequentialStream_Impl for BoundedStream_Impl {
         let Ok(mut buffer) = self.buffer.lock() else {
             return invalid().code();
         };
-        if u64::from(count) > MAXIMUM_BYTES.saturating_sub(buffer.position()) {
+        if u64::from(count) > MAXIMUM_BYTES.saturating_sub(buffer.bytes.position()) {
             return invalid().code();
         }
         let input = unsafe { std::slice::from_raw_parts(pv.cast::<u8>(), count as usize) };
-        if buffer.write_all(input).is_err() {
+        if buffer.bytes.write_all(input).is_err() {
             return invalid().code();
         }
+        buffer.written = true;
         if !written.is_null() {
             unsafe {
                 *written = count;
@@ -100,8 +118,8 @@ impl IStream_Impl for BoundedStream_Impl {
         let mut buffer = self.buffer.lock().map_err(|_| invalid())?;
         let base = match origin {
             STREAM_SEEK_SET => 0,
-            STREAM_SEEK_CUR => buffer.position(),
-            STREAM_SEEK_END => buffer.get_ref().len() as u64,
+            STREAM_SEEK_CUR => buffer.bytes.position(),
+            STREAM_SEEK_END => buffer.bytes.get_ref().len() as u64,
             _ => return Err(invalid()),
         };
         let next = i128::from(base) + i128::from(offset);
@@ -109,6 +127,7 @@ impl IStream_Impl for BoundedStream_Impl {
             return Err(invalid());
         }
         buffer
+            .bytes
             .seek(SeekFrom::Start(next as u64))
             .map_err(|_| invalid())?;
         if !position.is_null() {
@@ -125,6 +144,7 @@ impl IStream_Impl for BoundedStream_Impl {
         self.buffer
             .lock()
             .map_err(|_| invalid())?
+            .bytes
             .get_mut()
             .resize(size as usize, 0);
         Ok(())
@@ -152,7 +172,7 @@ impl IStream_Impl for BoundedStream_Impl {
         unsafe {
             *stat = STATSTG {
                 r#type: STGTY_STREAM.0 as u32,
-                cbSize: buffer.get_ref().len() as u64,
+                cbSize: buffer.bytes.get_ref().len() as u64,
                 ..Default::default()
             };
         }
@@ -181,12 +201,12 @@ mod tests {
                 .Seek(MAXIMUM_BYTES as i64, STREAM_SEEK_SET, None)
                 .unwrap();
             assert!(stream.Write(b"x".as_ptr().cast(), 1, None).is_err());
-            assert!(buffer.lock().unwrap().get_ref().is_empty());
+            assert!(buffer.lock().unwrap().bytes.get_ref().is_empty());
             stream.Seek(0, STREAM_SEEK_SET, None).unwrap();
             stream.Write(b"abcd".as_ptr().cast(), 4, None).ok().unwrap();
             stream.Seek(-2, STREAM_SEEK_CUR, None).unwrap();
             stream.Write(b"XY".as_ptr().cast(), 2, None).ok().unwrap();
         }
-        assert_eq!(buffer.lock().unwrap().get_ref(), b"abXY");
+        assert_eq!(buffer.lock().unwrap().bytes.get_ref(), b"abXY");
     }
 }
