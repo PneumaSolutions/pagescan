@@ -274,7 +274,8 @@ file came from, remove the quarantine flag with
 sane-utils sane-airscan` (Debian, Ubuntu), `sudo dnf install sane-backends
 sane-airscan` (Fedora). `scanimage -L` should then list the scanner; if it
 does not, pagescan will not see it either. The error has the code
-`sane_missing` in JSON and `ErrorKind::SaneMissing` in the library.
+`sane_missing` in JSON and `ErrorKind::SaneMissing` in the library. A program
+using the library looks for SANE once, so restart it after installing SANE.
 
 **Linux: threading.** SANE is not reentrant, so the library runs one SANE
 operation at a time (others wait, for at most about 10 seconds). Listing

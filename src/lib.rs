@@ -228,7 +228,8 @@ pub enum ErrorKind {
     /// Linux: the SANE library (`libsane.so.1`) could not be loaded, so no
     /// scanner can be used at all. This is not the same as "no scanners
     /// found", which is an empty list. The fix is to install SANE (the
-    /// `libsane1` or `sane-backends` package).
+    /// `libsane1` or `sane-backends` package). The library is looked for once
+    /// per process, so a program has to be restarted after SANE is installed.
     SaneMissing,
 }
 
