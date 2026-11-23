@@ -27,7 +27,7 @@ use image::DynamicImage;
 use std::{
     ffi::{CString, c_void},
     sync::{
-        Mutex, TryLockError,
+        Arc, Mutex, TryLockError,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -35,7 +35,9 @@ use std::{
 };
 
 static OPERATION: Mutex<()> = Mutex::new(());
-static CANCELLED: AtomicBool = AtomicBool::new(false);
+/// The running scan's own stop flag, so [`cancel`] reaches that scan however early it comes, even before it holds
+/// the SANE lock, and never the scan after it.
+static CURRENT: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 /// The open device of the running scan, so a scan that does not stop by
 /// itself can be nudged from the calling thread. Held while calling
 /// `sane_cancel` and while closing, so it is never used after `sane_close`.
@@ -55,7 +57,32 @@ const LOCK_WAIT: Duration = Duration::from_secs(10);
 /// later is nudged with `sane_cancel` from the calling thread
 /// ([`cancel_from_outside`]).
 pub fn cancel() {
-    CANCELLED.store(true, Ordering::Release);
+    if let Some(flag) = &*CURRENT.lock().unwrap_or_else(|e| e.into_inner()) {
+        flag.store(true, Ordering::Release);
+    }
+}
+
+/// A fresh stop flag made the current one for the length of a scan.
+struct ScanFlag(Arc<AtomicBool>);
+
+impl ScanFlag {
+    fn begin() -> Self {
+        let flag = Arc::new(AtomicBool::new(false));
+        *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(flag.clone());
+        Self(flag)
+    }
+}
+
+impl Drop for ScanFlag {
+    fn drop(&mut self) {
+        let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+        if current
+            .as_ref()
+            .is_some_and(|flag| Arc::ptr_eq(flag, &self.0))
+        {
+            *current = None;
+        }
+    }
 }
 
 /// `sane_cancel` on the running scan's device, from a thread other than the
@@ -466,6 +493,7 @@ pub fn scan(
     mut progress: impl FnMut(Progress),
     on_page: Option<OnPage<'_>>,
 ) -> ScanOutcome {
+    let flag = ScanFlag::begin();
     let activity = Activity::new(options.timeout);
     let mut pages = Pages::new(on_page).with_activity(activity.clone());
     // One message in flight: the scan thread waits while the caller is busy
@@ -474,12 +502,13 @@ pub fn scan(
     let link = Link::default();
     let thread_options = options.clone();
     let thread_activity = activity.clone();
+    let thread_flag = flag.0.clone();
     let guard = link.worker_guard();
     let spawned = std::thread::Builder::new()
         .name("pagescan-sane".into())
         .spawn(move || {
             let _guard = guard;
-            let result = scan_thread(&thread_options, &thread_activity, &sender);
+            let result = scan_thread(&thread_options, &thread_activity, &thread_flag, &sender);
             let _ = sender.send(Message::Done(result));
         });
     let result = match spawned {
@@ -487,7 +516,7 @@ pub fn scan(
             "Could not start the scan thread: {e}"
         ))),
         Ok(thread) => {
-            let (result, finished) = wait(&receiver, &activity, &mut pages, &mut progress);
+            let (result, finished) = wait(&receiver, &activity, &flag.0, &mut pages, &mut progress);
             drop(receiver);
             if finished {
                 let _ = thread.join();
@@ -515,6 +544,7 @@ pub fn scan(
 fn wait(
     receiver: &mpsc::Receiver<Message>,
     activity: &Activity,
+    flag: &AtomicBool,
     pages: &mut Pages<'_>,
     progress: &mut impl FnMut(Progress),
 ) -> (Result<(), ScanError>, bool) {
@@ -533,7 +563,7 @@ fn wait(
             Ok(Message::Page(page)) => {
                 if let Err(e) = pages.accept(page, |n| progress(Progress::PageDone(n))) {
                     // Stop the scan thread at its next read.
-                    CANCELLED.store(true, Ordering::Release);
+                    flag.store(true, Ordering::Release);
                     return (Err(ScanError::new(e)), finish_soon(receiver));
                 }
             }
@@ -546,9 +576,9 @@ fn wait(
                 );
             }
         }
-        // A cancel counts only once this scan holds the lock; before that it
-        // may have been meant for the scan before.
-        let cancelled = started && CANCELLED.load(Ordering::Acquire);
+        // The flag is this scan's own, so a cancel always counts; but until the scan holds the SANE lock, the handle
+        // a nudge would reach is another scan's, so the watchdog only acts on it from then.
+        let cancelled = started && flag.load(Ordering::Acquire);
         match watchdog.check(Instant::now(), cancelled) {
             Action::Wait => {}
             Action::Nudge => nudge_in_background(cancel_from_outside),
@@ -586,8 +616,8 @@ fn nudge_in_background(nudge: impl FnOnce() + Send + 'static) {
     }
 }
 
-fn stop_reason(activity: &Activity) -> Option<ScanError> {
-    if CANCELLED.load(Ordering::Acquire) {
+fn stop_reason(flag: &AtomicBool, activity: &Activity) -> Option<ScanError> {
+    if flag.load(Ordering::Acquire) {
         Some(ScanError::new("The scan was cancelled."))
     } else if activity.expired(Instant::now()) {
         Some(ScanError::new("The scan timed out."))
@@ -601,20 +631,18 @@ fn stop_reason(activity: &Activity) -> Option<ScanError> {
 fn scan_thread(
     options: &ScanOptions,
     activity: &Activity,
+    flag: &AtomicBool,
     sender: &mpsc::SyncSender<Message>,
 ) -> Result<(), ScanError> {
     let gone = || ScanError::new("The scan was stopped.");
     let api = ffi::api()?;
     let session = Session::start(api)?;
-    // Cleared only once this scan holds the SANE lock, so a cancel meant for
-    // a scan still running is not lost or carried over.
-    CANCELLED.store(false, Ordering::Release);
     sender.send(Message::Started).map_err(|_| gone())?;
     let handle = Handle::open(&session, &options.device)?;
     let names = source_names(&handle);
     let feeder = configure(&handle, options, &names)?;
     *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.raw as usize);
-    if let Some(reason) = stop_reason(activity) {
+    if let Some(reason) = stop_reason(flag, activity) {
         return Err(reason);
     }
     let mut count = 0;
@@ -626,17 +654,15 @@ fn scan_thread(
             // A feeder that runs out after some pages has finished normally.
             ffi::STATUS_NO_DOCS if feeder && count > 0 => return Ok(()),
             ffi::STATUS_CANCELLED => {
-                return Err(
-                    stop_reason(activity).unwrap_or_else(|| ScanError::new(ffi::explain(status)))
-                );
+                return Err(stop_reason(flag, activity)
+                    .unwrap_or_else(|| ScanError::new(ffi::explain(status))));
             }
             _ => {
-                return Err(
-                    stop_reason(activity).unwrap_or_else(|| ScanError::new(ffi::explain(status)))
-                );
+                return Err(stop_reason(flag, activity)
+                    .unwrap_or_else(|| ScanError::new(ffi::explain(status))));
             }
         }
-        let page = read_page(&handle, activity, &mut |event| {
+        let page = read_page(&handle, activity, flag, &mut |event| {
             if let Progress::Percent(percent) = event {
                 // Dropped rather than waited for if the caller is busy.
                 let _ = sender.try_send(Message::Percent(percent));
@@ -655,7 +681,7 @@ fn scan_thread(
                 "The scan reached {MAXIMUM_PAGES} pages."
             )));
         }
-        if let Some(reason) = stop_reason(activity) {
+        if let Some(reason) = stop_reason(flag, activity) {
             return Err(reason);
         }
     }
@@ -665,6 +691,7 @@ fn scan_thread(
 fn read_page(
     handle: &Handle,
     activity: &Activity,
+    flag: &AtomicBool,
     progress: &mut impl FnMut(Progress),
 ) -> Result<DynamicImage, ScanError> {
     let parameters = handle.parameters()?;
@@ -708,13 +735,12 @@ fn read_page(
             }
             ffi::STATUS_EOF => break,
             ffi::STATUS_CANCELLED => {
-                return Err(
-                    stop_reason(activity).unwrap_or_else(|| ScanError::new(ffi::explain(status)))
-                );
+                return Err(stop_reason(flag, activity)
+                    .unwrap_or_else(|| ScanError::new(ffi::explain(status))));
             }
             _ => return Err(ScanError::new(ffi::explain(status))),
         }
-        if let Some(reason) = stop_reason(activity) {
+        if let Some(reason) = stop_reason(flag, activity) {
             return Err(reason);
         }
     }

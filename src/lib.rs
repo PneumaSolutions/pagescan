@@ -356,10 +356,9 @@ pub fn stuck_driver_threads() -> usize {
 }
 
 /// Ask a running [`scan`] to stop. Pages finished so far are kept.
-/// Safe to call from any thread. It reaches only a scan that is already
-/// running: a scan started afterwards clears it (on Linux, once it holds
-/// SANE), so a caller that may cancel just as a scan starts should call it
-/// again once the scan reports progress. A driver that ignores it is given
+/// Safe to call from any thread. Each scan has a stop flag of its own, made
+/// when [`scan`] is called, so a cancel reaches the scan most recently started
+/// however early it comes, and a cancel sent between scans reaches neither. A driver that ignores it is given
 /// up on, as described under [`ScanOptions::timeout`].
 pub fn cancel() {
     #[cfg(windows)]

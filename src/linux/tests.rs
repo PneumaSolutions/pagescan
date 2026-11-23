@@ -9,6 +9,12 @@ fn enabled() -> bool {
     std::env::var_os("PAGESCAN_SANE_TEST").is_some()
 }
 
+/// One test at a time: [`cancel`] reaches the scan started last, as in an app, which scans one at a time.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn options(source: SourceChoice) -> ScanOptions {
     let mut options = ScanOptions::new("test:0");
     options.source = source;
@@ -22,6 +28,7 @@ fn test_backend_is_listed_with_flatbed_and_feeder() {
     if !enabled() {
         return;
     }
+    let _serial = serial();
     let devices = devices().unwrap();
     let device = devices
         .iter()
@@ -37,6 +44,7 @@ fn flatbed_gives_one_full_bed_page_at_the_requested_dpi() {
     if !enabled() {
         return;
     }
+    let _serial = serial();
     let outcome = crate::scan(&options(SourceChoice::Flatbed), |_| {});
     assert!(outcome.error.is_none(), "{:?}", outcome.error);
     assert_eq!(outcome.pages.len(), 1);
@@ -55,6 +63,7 @@ fn feeder_delivers_every_sheet_in_order_then_stops_when_empty() {
     if !enabled() {
         return;
     }
+    let _serial = serial();
     let mut delivered = vec![];
     let mut done = vec![];
     let outcome = crate::scan_with_pages(
@@ -82,6 +91,7 @@ fn color_pages_come_back_as_rgb() {
     if !enabled() {
         return;
     }
+    let _serial = serial();
     let mut options = options(SourceChoice::Auto);
     options.color = ColorMode::Color;
     let outcome = crate::scan(&options, |_| {});
@@ -94,6 +104,7 @@ fn cancel_keeps_the_pages_already_scanned() {
     if !enabled() {
         return;
     }
+    let _serial = serial();
     let outcome = crate::scan_with_pages(
         &options(SourceChoice::Feeder),
         |_| {},
@@ -112,6 +123,7 @@ fn an_unknown_device_is_an_error_not_a_hang() {
     if !enabled() {
         return;
     }
+    let _serial = serial();
     let mut options = options(SourceChoice::Auto);
     options.device = "test:99".into();
     let outcome = crate::scan(&options, |_| {});
@@ -124,6 +136,7 @@ fn duplex_on_a_one_sided_feeder_is_refused() {
     if !enabled() {
         return;
     }
+    let _serial = serial();
     let mut options = options(SourceChoice::Feeder);
     options.duplex = true;
     let outcome = crate::scan(&options, |_| {});
@@ -219,6 +232,7 @@ fn a_long_run_that_keeps_delivering_is_not_cut_off_by_the_timeout() {
     if !enabled() {
         return;
     }
+    let _serial = serial();
     // 10 sheets, each handled for 400 ms: the run lasts about 4 s, far past
     // the 1.5 s timeout, but the driver is never silent for that long.
     let mut options = options(SourceChoice::Feeder);
@@ -232,4 +246,22 @@ fn a_long_run_that_keeps_delivering_is_not_cut_off_by_the_timeout() {
     );
     assert!(outcome.error.is_none(), "{:?}", outcome.error);
     assert_eq!(outcome.delivered, 10);
+}
+
+#[test]
+fn a_cancel_reaches_the_scan_in_progress_however_early_and_never_the_next() {
+    let _serial = serial();
+    let first = ScanFlag::begin();
+    cancel();
+    assert!(
+        first.0.load(Ordering::Acquire),
+        "a cancel before the scan holds SANE is kept"
+    );
+    drop(first);
+    cancel();
+    let second = ScanFlag::begin();
+    assert!(
+        !second.0.load(Ordering::Acquire),
+        "a cancel between scans reaches neither"
+    );
 }
