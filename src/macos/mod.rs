@@ -876,8 +876,9 @@ fn run_scan(
         let percent = unsafe { unit.scanProgressPercentDone() }.clamp(0.0, 100.0) as i32;
         if percent != last_percent {
             last_percent = percent;
-            activity.touch();
             progress(Progress::Percent(percent));
+            // After the caller's callback, whose time isn't the scanner's.
+            activity.touch();
         }
         let (files, completed, ended, gone) = {
             let events = delegate.events();
