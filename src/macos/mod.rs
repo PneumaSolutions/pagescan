@@ -349,12 +349,15 @@ impl Delegate {
 /// Run the current (main) run loop for up to 50 ms, dispatching the app's
 /// own events first when the scan asked for that.
 fn run_briefly() {
-    if APP_EVENTS.load(Ordering::Acquire) {
-        dispatch_app_events();
-    }
-    let limit = NSDate::dateWithTimeIntervalSinceNow(0.05);
-    let ran =
-        NSRunLoop::currentRunLoop().runMode_beforeDate(unsafe { NSDefaultRunLoopMode }, &limit);
+    // Drained each pass, as an app's own event loop does: otherwise a long feeder scan keeps every autoreleased
+    // event and string until it returns, and a command line program without a pool of its own keeps them for good.
+    let ran = objc2::rc::autoreleasepool(|_| {
+        if APP_EVENTS.load(Ordering::Acquire) {
+            dispatch_app_events();
+        }
+        let limit = NSDate::dateWithTimeIntervalSinceNow(0.05);
+        NSRunLoop::currentRunLoop().runMode_beforeDate(unsafe { NSDefaultRunLoopMode }, &limit)
+    });
     if !ran {
         // No input sources yet; avoid spinning.
         std::thread::sleep(Duration::from_millis(20));
