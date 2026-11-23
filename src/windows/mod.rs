@@ -489,6 +489,9 @@ pub(crate) struct CaptureState {
     /// The timeout clock: the scan times out when the driver has been quiet
     /// for the whole timeout.
     pub(crate) activity: Activity,
+    /// The timeout once seen, by the driver's thread or the caller's watchdog. Latched, since the clock is touched
+    /// again when the caller takes a page, which would otherwise undo a timeout already acted on.
+    pub(crate) timed_out: AtomicBool,
     /// This scan's own stop flag (see [`CURRENT`]).
     pub(crate) stop: Arc<AtomicBool>,
     pub(crate) color: ColorMode,
@@ -586,7 +589,8 @@ fn finish_page(state: &mut CaptureState) -> Result<()> {
 pub(crate) fn stopped(state: &CaptureState) -> Option<Error> {
     if state.stop.load(Ordering::Acquire) {
         Some(error("The scan was cancelled."))
-    } else if state.activity.expired(Instant::now()) {
+    } else if state.timed_out.load(Ordering::Acquire) || state.activity.expired(Instant::now()) {
+        state.timed_out.store(true, Ordering::Release);
         Some(error("The scan timed out."))
     } else {
         None
@@ -763,6 +767,7 @@ pub fn scan(
         stream: None,
         failure: None,
         activity: activity.clone(),
+        timed_out: AtomicBool::new(false),
         stop: stop.clone(),
         color: options.color,
         progress: sender,
@@ -814,7 +819,16 @@ pub fn scan(
                     handle(event);
                 }
                 let cancelled = stop.load(Ordering::Acquire);
-                if watchdog.check(Instant::now(), cancelled) == Action::Abandon {
+                let now = Instant::now();
+                if activity.expired(now) {
+                    // The driver's next callback stops on the same reason the watchdog acts on.
+                    state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .timed_out
+                        .store(true, Ordering::Release);
+                }
+                if watchdog.check(now, cancelled) == Action::Abandon {
                     debug("the scanner driver did not stop; leaving its thread");
                     // Keep it stopped for good: a scan started later has a
                     // flag of its own and cannot wake this one.
@@ -991,6 +1005,7 @@ mod tests {
             stream: None,
             failure: None,
             activity: Activity::new(Duration::from_secs(5)),
+            timed_out: AtomicBool::new(false),
             stop: Arc::default(),
             color: ColorMode::Gray,
             progress: sender,
@@ -1011,6 +1026,7 @@ mod tests {
             stream: None,
             failure: None,
             activity: Activity::new(Duration::from_secs(5)),
+            timed_out: AtomicBool::new(false),
             stop: Arc::default(),
             color: ColorMode::Gray,
             progress: sender,
@@ -1088,6 +1104,7 @@ mod tests {
             stream: None,
             failure: None,
             activity,
+            timed_out: AtomicBool::new(false),
             stop: Arc::default(),
             color: ColorMode::Gray,
             progress: sender,
@@ -1159,6 +1176,22 @@ mod tests {
         std::thread::sleep(Duration::from_millis(150));
         let reason = stopped(&state.lock().unwrap()).unwrap();
         assert!(explain(&reason).contains("timed out"));
+    }
+
+    #[test]
+    fn a_timeout_once_seen_stays_the_reason_after_the_clock_is_touched() {
+        let state = waiting_state(0, false, Activity::new(Duration::from_millis(50)));
+        std::thread::sleep(Duration::from_millis(100));
+        let state = state.lock().unwrap();
+        assert!(explain(&stopped(&state).unwrap()).contains("timed out"));
+        // The caller taking a page touches the clock; the driver must still see the timeout it already acted on.
+        state.activity.touch();
+        let reason = stopped(&state).expect("still stopped");
+        assert!(
+            explain(&reason).contains("timed out"),
+            "{}",
+            explain(&reason)
+        );
     }
 
     #[test]
