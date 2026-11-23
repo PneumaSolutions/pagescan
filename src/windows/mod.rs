@@ -529,10 +529,17 @@ pub(crate) fn wait_for_room(state: &Mutex<CaptureState>) {
 }
 
 /// A panic must not cross back into the driver through COM, which would
-/// abort the process: it becomes an error result instead.
-fn guarded<T>(body: impl FnOnce() -> Result<T>) -> Result<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(body))
-        .unwrap_or_else(|_| Err(error("The scanned page could not be read.")))
+/// abort the process: it becomes an error result instead, and its reason is kept and the scan stopped, since the
+/// panic poisoned the state's lock and the driver's error alone would only say "Scanner error 0x80004005."
+fn guarded<T>(state: &Mutex<CaptureState>, body: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).unwrap_or_else(|_| {
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        state.stop.store(true, Ordering::Release);
+        Err(remember(
+            &mut state,
+            error("The scanned page could not be read."),
+        ))
+    })
 }
 
 impl CaptureState {
@@ -609,14 +616,14 @@ fn remember(state: &mut CaptureState, e: Error) -> Error {
 
 impl IWiaTransferCallback_Impl for Callback_Impl {
     fn TransferCallback(&self, _: i32, parameters: *const WiaTransferParams) -> Result<()> {
-        let page_done = guarded(|| self.transfer_callback(parameters))?;
+        let page_done = guarded(&self.state, || self.transfer_callback(parameters))?;
         if page_done {
             wait_for_room(&self.state);
         }
         Ok(())
     }
     fn GetNextStream(&self, _: i32, _: &BSTR, _: &BSTR) -> Result<IStream> {
-        guarded(|| self.next_stream())
+        guarded(&self.state, || self.next_stream())
     }
 }
 
@@ -627,7 +634,7 @@ impl Callback_Impl {
             return Err(error("Missing scanner progress."));
         }
         let p = unsafe { &*parameters };
-        let mut state = self.state.lock().map_err(io_error)?;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = stopped(&state) {
             return Err(remember(&mut state, e));
         }
@@ -656,7 +663,7 @@ impl Callback_Impl {
     }
 
     fn next_stream(&self) -> Result<IStream> {
-        let mut state = self.state.lock().map_err(io_error)?;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let refusal = if let Some(e) = stopped(&state) {
             Some(e)
         } else if state.has_partial_page() {
@@ -1199,10 +1206,20 @@ mod tests {
     }
 
     #[test]
-    fn a_panic_in_a_driver_callback_becomes_an_error() {
-        let result: Result<()> = guarded(|| panic!("decoder bug"));
+    fn a_panic_in_a_driver_callback_becomes_an_error_that_keeps_its_reason() {
+        let state = waiting_state(0, false, Activity::new(Duration::from_secs(5)));
+        assert_eq!(guarded(&state, || Ok(3)).unwrap(), 3);
+        let result: Result<()> = guarded(&state, || {
+            let _held = state.lock().unwrap();
+            panic!("decoder bug")
+        });
         assert!(result.is_err());
-        assert_eq!(guarded(|| Ok(3)).unwrap(), 3);
+        let state = state.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(state.stop.load(Ordering::Acquire), "the scan is stopped");
+        assert_eq!(
+            state.failure.as_deref(),
+            Some("The scanned page could not be read.")
+        );
     }
 
     #[test]
