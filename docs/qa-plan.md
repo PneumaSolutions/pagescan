@@ -1,5 +1,16 @@
 # pagescan release QA plan
 
+> **2026-11-24: the command-line tool was removed** in favor of Python and C
+> bindings (see the changelog). The case IDs and steps below that say
+> `pagescan list`, `pagescan scan`, stdin `cancel`, exit codes or "the
+> executable" were written for the CLI and still describe what to check, but
+> must be re-expressed against the bindings (the Python module is the easiest
+> way to drive them by hand: `pagescan.list_scanners()`, `pagescan.scan(...)`,
+> `pagescan.cancel()`) before the next QA cycle. The CLI-contract cases
+> (`PS-CLI-*`) are retired; the C and Python surfaces need their own cases,
+> including macOS: `scan` on the main thread of a GUI app with `app_events`,
+> permissions prompts for the app, and Stop. This is a follow-up.
+
 This plan says how Pneuma tests a pagescan release before it is signed and published. It replaces ad hoc testing with a fixed core suite that runs every release, plus exploratory sessions that rotate between testers.
 
 Files:

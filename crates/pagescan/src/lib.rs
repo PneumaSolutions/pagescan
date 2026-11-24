@@ -58,7 +58,7 @@ pub(crate) fn debug(message: &str) {
 
 /// The message when a saved device ID no longer matches a scanner. Device IDs
 /// can change (a USB bus address after a replug, a network address), so it
-/// says to look again; it does not name the CLI, which library callers lack.
+/// says to look again; it does not name a command, which library callers lack.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) const NOT_FOUND: &str = "The scanner was not found. Check that it is switched on and connected, then look for scanners again: its ID may have changed.";
 
@@ -238,7 +238,8 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
-    /// The CLI's `code` for this kind, or `None` for [`ErrorKind::Other`].
+    /// A stable, machine-readable code for this kind (the Python bindings'
+    /// `ScanError.code`), or `None` for [`ErrorKind::Other`].
     pub fn code(self) -> Option<&'static str> {
         match self {
             Self::Other => None,

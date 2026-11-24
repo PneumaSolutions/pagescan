@@ -1,13 +1,13 @@
 # pagescan
 
 Scan pages from flatbed and document-feeder scanners on Windows, macOS and Linux,
-from the command line or as a Rust library.
+from Python, from C (and anything that can call C), or as a Rust library.
 
-`pagescan` is a single small executable with no runtime dependencies. Every
-command prints one JSON object, so any language can drive it with a
-subprocess call. It was built for screen-reader and accessibility software
-that needs a dependable "scan a page" button, but it works for anything that
-needs to get pages off a scanner.
+`pagescan` is a Rust library with two bindings: a Python extension module
+(`pip install`, prebuilt wheels, nothing else to ship) and a C API (a shared
+library and a header). It was built for screen-reader and accessibility
+software that needs a dependable "scan a page" button, but it works for
+anything that needs to get pages off a scanner.
 
 - **Windows:** WIA 2.0, with an automatic WIA 1.0 fallback. USB scanners
   and network scanners using Windows' built-in eSCL (AirScan) driver both
@@ -16,164 +16,291 @@ needs to get pages off a scanner.
   Preview. It covers USB, shared and Bonjour (network/AirScan) scanners.
 - **Linux:** SANE, loaded at run time (no build-time dependency). Any SANE
   backend works, including sane-airscan for driverless network scanners.
-  Without SANE installed, errors carry the code `sane_missing`.
-- **Output:** PNG, JPEG, or a single image PDF. Color or gray, 50 to 1200 DPI.
+  Without SANE installed, errors are `SaneMissingError` in Python,
+  `PAGESCAN_STATUS_SANE_MISSING` in C and `ErrorKind::SaneMissing` in Rust.
+- **Pages:** decoded 8-bit color or gray images, 50 to 1200 DPI. Save them
+  as PNG, JPEG, or a single image PDF, or keep them in memory.
+
+The crates:
+
+| Crate | What it is |
+| --- | --- |
+| `crates/pagescan` | The core Rust library. |
+| `crates/pagescan-py` | The Python package (`import pagescan`), built with PyO3 and maturin. |
+| `crates/pagescan-ffi` | The C API: `libpagescan.so`, `libpagescan.dylib` or `pagescan.dll`, and `include/pagescan.h`. |
 
 ## Status
 
 | Platform | Build | Tested on hardware |
 | --- | --- | --- |
-| Windows x64 | Yes | Yes: an HP Color LaserJet Pro MFP 3301 over eSCL (network), through both WIA 2.0 and WIA 1.0. `list`, plus flatbed scans in gray and color PNG and gray PDF at 300 DPI. |
+| Windows x64 | Yes | Yes: an HP Color LaserJet Pro MFP 3301 over eSCL (network), through both WIA 2.0 and WIA 1.0. listing, plus flatbed scans in gray and color PNG and gray PDF at 300 DPI. |
 | Windows arm64 | Configured in CI (not yet run) | No |
 | macOS (Apple silicon and Intel) | Type-checks | **No. The macOS backend has not been run on a Mac or a scanner yet.** |
 | Linux (x64, arm64) | Yes | SANE's virtual `test` scanner (flatbed, 10-sheet feeder) and a simulated eSCL network scanner through sane-airscan (flatbed, duplex feeder), in CI and on arm64. Not yet on a real scanner. |
 
-Not yet tested anywhere: document feeders, duplex scanning, cancelling a
+The Python and C bindings are tested on Linux against SANE's virtual test
+scanner and the simulated eSCL scanner (in CI), and their build and basic
+tests run on Windows and macOS. **Not yet tested: the macOS run loop,
+permissions and event dispatch inside a real GUI app (they need a Mac, a
+scanner and an app).** Not yet tested anywhere else: document feeders, duplex scanning, cancelling a
 scan in progress, and USB scanners. See [QA checklist](#qa-checklist). Bug
 reports with your scanner model are very welcome.
 
 ## Install
 
-There are no published packages yet. Build from source with Rust 1.88 or
-newer:
+There are no published packages yet. Prebuilt files are attached to each
+GitHub release once tagged releases exist. None of them is code-signed: sign
+them as part of your own app.
+
+**Python 3.9 or newer:** one wheel per platform (Windows x64, macOS
+universal2, Linux x86_64; abi3, so it serves every Python version). Install
+the wheel from the release page, or build it:
 
 ```
+pip install maturin
 git clone https://github.com/PneumaSolutions/pagescan
-cd pagescan
-cargo build --release
+cd pagescan/crates/pagescan-py
+maturin build --release
+pip install ../../target/wheels/pagescan-*.whl
 ```
 
-The executable is `target/release/pagescan` (`pagescan.exe` on Windows).
-Copy it anywhere. Once tagged releases exist, prebuilt binaries for Windows
-x64, Windows arm64 and macOS (universal) will be attached to each GitHub
-release.
+py2app and PyInstaller bundle it like any other compiled module.
 
-## Command-line usage
-
-### List scanners
+**C:** each release has a zip per platform with the shared library and
+`pagescan.h`. To build it yourself, with Rust 1.88 or newer:
 
 ```
-pagescan list
+cargo build --release -p pagescan-ffi
 ```
 
-```json
-{
-  "ok": true,
-  "scanners": [
-    {
-      "id": "SWD\\Escl\\3ebf34d4-7062-4fdc-9f58-9c98295ca96e",
-      "name": "HP Color LaserJet Pro MFP 3301 [0B5F1B]",
-      "sources": [
-        { "id": "SWD\\Escl\\3ebf34d4-7062-4fdc-9f5\\Flatbed", "kind": "flatbed", "duplex": false },
-        { "id": "SWD\\Escl\\3ebf34d4-7062-4fdc-9f5\\Feeder", "kind": "feeder", "duplex": true }
-      ]
-    }
-  ]
-}
-```
+This gives `target/release/libpagescan.so` (`libpagescan.dylib` on macOS,
+`pagescan.dll` and `pagescan.dll.lib` on Windows). The header
+`crates/pagescan-ffi/include/pagescan.h` is generated by cbindgen on every
+build and is committed.
 
-Output is shown pretty-printed here; the tool prints it on one line. No
-scanners gives `"scanners": []`. If one scanner's sources cannot be read,
-that scanner gets an `"error"` field and empty `sources`, and the rest of
-the list is unaffected. This includes a driver that does not answer: each
-scanner gets about 8 seconds, so `list` finishes even if one driver hangs.
-On Windows, a network scanner listed through both Windows' eSCL driver and
-the manufacturer's driver is shown once.
+**Rust:** see [Using it as a Rust library](#using-it-as-a-rust-library).
 
-On macOS, `list` waits a few seconds so network scanners have time to appear.
+There is no command-line tool any more; see the [changelog](CHANGELOG.md).
 
-### Scan
-
-```
-pagescan scan --device "SWD\Escl\3ebf34d4-7062-4fdc-9f58-9c98295ca96e" --dpi 300 --gray --format pdf --out C:\Scans
-```
-
-```json
-{"ok":true,"pages":1,"files":["C:\\Scans\\scan-20261121-143005.pdf"],"format":"pdf","dpi":300,"color":"gray","error":null,"hresult":null}
-```
-
-| Option | Meaning |
-| --- | --- |
-| `--device ID` | Required. A scanner `id` from `list`. |
-| `--out DIR` | Required. Folder for the output files. Created if missing. |
-| `--dpi N` | 50 to 1200, default 300. The scanner must support it exactly; there is no silent fallback, and the error lists the values it does support. |
-| `--color`, `--gray` | Color mode, default color. |
-| `--format png\|jpeg\|pdf` | Default png. PNG and JPEG write one file per page (`PREFIX-001.png`, ...). PDF writes one file (`PREFIX.pdf`). |
-| `--source auto\|flatbed\|feeder\|ID` | Default `auto`: the flatbed if there is one, else the feeder. A source `id` from `list` also works. |
-| `--duplex` | Scan both sides (feeder only). |
-| `--prefix NAME` | File name prefix, default `scan-YYYYMMDD-HHMMSS` (UTC). Up to 100 characters, with no path separators, `..`, or characters Windows does not allow in file names. Existing files are never overwritten: if a name is taken, nothing is saved and `error` says so. With the default prefix, a second scan in the same second gets `-2`, `-3`, ... added instead. |
-| `--timeout SECONDS` | Give up after this long, default 900, at most 86400. |
-| `--progress` | Print progress as JSON lines on stderr: `{"progress":40}`, `{"page":1}`. |
-
-While a scan runs, writing the line `cancel` to its stdin stops it. Pages
-already finished are still saved.
-
-Exit codes: `0` success, `1` scanner or save error, `2` bad arguments. On
-failure the JSON has `"ok": false` and an `error` message written to be read
-aloud. If a feeder scan stops partway (a paper jam, for example), the
-finished pages are still saved and listed in `files`.
-
-The complete protocol is in [docs/protocol.md](docs/protocol.md).
-
-## Calling it from other languages
-
-### Python
+## Using it from Python
 
 ```python
-import json
-import subprocess
+import pagescan
 
-EXE = "pagescan"  # or a full path, e.g. r"C:\Tools\pagescan.exe"
+devices = pagescan.list_scanners()
+if not devices:
+    raise SystemExit("No scanner found.")
 
-def run(*args):
-    result = subprocess.run([EXE, *args], capture_output=True, text=True)
-    return json.loads(result.stdout)
-
-found = run("list")
-if not found["ok"] or not found["scanners"]:
-    raise SystemExit(found.get("error") or "No scanner found.")
-
-device = found["scanners"][0]["id"]
-scan = run("scan", "--device", device, "--dpi", "300", "--gray",
-           "--out", "scans", "--format", "png")
-if scan["ok"]:
-    print("Scanned", scan["pages"], "page(s):", scan["files"])
-else:
-    print("Scan failed:", scan["error"], "Saved:", scan["files"])
+result = pagescan.scan(devices[0].id, dpi=300, color="gray")
+paths = pagescan.save(result.pages, "scans", format="pdf")
+print("Scanned", result.page_count, "page(s):", paths)
 ```
 
-To show progress or offer a Cancel button, start it with `subprocess.Popen`
-and `--progress`. Read JSON lines from stderr, write `cancel\n` to stdin to
-stop, and read the result from stdout when it exits.
+The whole API is in [the type stubs](crates/pagescan-py/python/pagescan/__init__.pyi):
 
-### Node.js
+- `list_scanners() -> list[Device]`. A `Device` has `id`, `name`, `sources`
+  (each with `id`, `kind` of `"flatbed"` or `"feeder"`, and `duplex`) and
+  `error`.
+- `scan(device_id, *, source="auto", dpi=300, color="color", duplex=False,
+  timeout=900.0, app_events=False, on_page=None, on_progress=None)` returns a
+  `ScanResult` with `pages` (a list of `Page`), `delivered` and `page_count`.
+  A `Page` has `width`, `height`, `mode` (`"RGB"` or `"L"`), `tobytes()`,
+  `to_png()` and `to_jpeg()`.
+- `on_page(number, page)` streams: each page is handed over as it is decoded
+  and is not kept in `ScanResult.pages` (`delivered` counts them).
+  `on_progress(event)` gets a `Progress` with `kind` (`"percent"`,
+  `"page_done"` or `"receiving"`) and `value`. `"receiving"` means data is
+  arriving for a page whose size the scanner did not give.
+- `cancel()` stops the running scan from any thread. Pages finished so far
+  are kept.
+- `save(pages, directory, *, format="png", prefix=None, dpi=300)` writes
+  PNG or JPEG files, or one PDF, and never overwrites a file.
+- `stuck_driver_threads()`, as in the Rust library.
 
-```js
-const { execFile } = require("node:child_process");
+**Errors** are Python exceptions. `ScanError` (a `PagescanError`) is a
+scanner or driver error, and its message is written to be read aloud. It
+also has `hresult` (Windows), `code` (`"sane_missing"` or `None`), and
+`pages` and `delivered`: what was scanned before the error, so a feeder jam
+on page 5 still gives you pages 1 to 4. `SaneMissingError` is a `ScanError`.
+A cancelled scan also ends with a `ScanError` ("The scan was cancelled."),
+with the finished pages on it. Bad arguments raise `ValueError` or
+`TypeError`; file problems from `save` raise `OSError`. An exception raised
+by your `on_page` or `on_progress` cancels the scan and is raised from
+`scan()`. So is Ctrl-C (it is noticed whenever a progress event arrives).
 
-function pagescan(args) {
-  return new Promise((resolve, reject) => {
-    execFile("pagescan", args, (error, stdout) => {
-      // Exit code 1 still prints JSON describing the failure.
-      try { resolve(JSON.parse(stdout)); } catch { reject(error); }
-    });
-  });
+### Threads: never call these from a UI thread
+
+`list_scanners()` and `scan()` block until they finish, which can take
+seconds or minutes (a feeder run, a network scanner that is slow to answer).
+They release the GIL while they wait, so other Python threads keep running,
+but they still hold the calling thread. In a GUI app, make them from a
+worker thread and hand the results to the UI thread the way your toolkit
+does (`wx.CallAfter`, a Qt signal, `loop.call_soon_threadsafe`):
+
+```python
+import threading
+import wx
+import pagescan
+
+def scan_in_background(frame, device_id):
+    def work():
+        try:
+            result = pagescan.scan(
+                device_id,
+                dpi=300,
+                on_page=lambda n, page: wx.CallAfter(frame.page_ready, n, page),
+                on_progress=lambda p: wx.CallAfter(frame.progress, p.kind, p.value),
+            )
+            wx.CallAfter(frame.scan_done, result.page_count, None)
+        except pagescan.ScanError as error:
+            wx.CallAfter(frame.scan_done, len(error.pages) + error.delivered, error)
+    threading.Thread(target=work, daemon=True).start()
+
+# The Stop button, on the UI thread:
+#     pagescan.cancel()
+```
+
+The callbacks run on the worker thread, with the GIL held, so keep them
+short and do not touch the UI from them directly.
+
+**macOS is different for `scan()`.** ImageCaptureCore delivers its callbacks
+on the main thread only, so `scan()` must be called from the main thread
+there (from another thread it raises `ScanError`). A GUI app should call it
+from its main thread with `app_events=True`: the GIL is released, and the
+app's own pending events are dispatched while the scan waits, so its windows
+answer and its Stop button can call `cancel()`. Your event handlers then run
+during the scan and must not start another scan or close the window that
+started it. `list_scanners()` is fine from a worker thread on every
+platform; on macOS it posts the work to the main thread, which must be
+running its run loop. Read [Threading](#threading) below before shipping a
+macOS app. A script with no GUI can simply call `scan()` from its main
+thread on any platform.
+
+## Using it from C
+
+The header is `crates/pagescan-ffi/include/pagescan.h`; every function is
+documented there. The shape of the API:
+
+- **Opaque handles, explicit frees.** `pagescan_list_scanners` gives a
+  `PagescanDevices` (free with `pagescan_devices_free`);
+  `pagescan_options_new` gives `PagescanOptions` (`pagescan_options_free`);
+  `pagescan_scan` gives a `PagescanResult` (`pagescan_result_free`);
+  encoding a page gives a buffer (`pagescan_buffer_free`). Freeing NULL is a
+  no-op. Strings and pages returned as "borrowed" live as long as the handle
+  they came from.
+- **Error codes plus a last-error string.** Fallible functions return a
+  `PagescanStatus`. When it is not `PAGESCAN_STATUS_OK`,
+  `pagescan_last_error()` returns a message for the calling thread, valid
+  until the next failing call on that thread. A scan that fails or is
+  cancelled still returns the pages it finished in its result.
+- **Callbacks with a user-data pointer.** Progress and page callbacks get
+  your `void *user_data` back. Return nonzero from either to cancel the
+  scan. A page passed to a callback is borrowed: it is valid only until the
+  callback returns, so copy what you need or keep it with
+  `pagescan_page_clone`.
+- **Panic-safe.** Every exported function catches Rust panics and turns
+  them into `PAGESCAN_STATUS_PANIC` (or a NULL or zero return) and a
+  last-error message. Do not throw C++ exceptions or `longjmp` out of a
+  callback.
+
+```c
+#include "pagescan.h"
+#include <stdio.h>
+
+static int32_t on_page(size_t number, const PagescanPage *page, void *user_data) {
+    printf("page %zu: %u x %u\n", number, pagescan_page_width(page),
+           pagescan_page_height(page));
+    return 0; /* nonzero would cancel the scan */
 }
 
-(async () => {
-  const found = await pagescan(["list"]);
-  if (!found.ok || found.scanners.length === 0) throw new Error(found.error || "No scanner found.");
-  const result = await pagescan(["scan", "--device", found.scanners[0].id,
-                                 "--dpi", "300", "--out", "scans", "--format", "pdf"]);
-  console.log(result.ok ? result.files : result.error);
-})();
+int main(void) {
+    PagescanDevices *devices = NULL;
+    if (pagescan_list_scanners(&devices) != PAGESCAN_STATUS_OK) {
+        fprintf(stderr, "%s\n", pagescan_last_error());
+        return 1;
+    }
+    if (pagescan_devices_count(devices) == 0) {
+        puts("No scanner found.");
+        pagescan_devices_free(devices);
+        return 1;
+    }
+    PagescanOptions *options = NULL;
+    pagescan_options_new(pagescan_devices_id(devices, 0), &options);
+    pagescan_devices_free(devices);
+    pagescan_options_set_dpi(options, 300);
+    pagescan_options_set_color(options, PAGESCAN_COLOR_GRAY);
+
+    PagescanStatus status = pagescan_scan(options, NULL, on_page, NULL, NULL);
+    if (status != PAGESCAN_STATUS_OK) {
+        fprintf(stderr, "%s\n", pagescan_last_error());
+    }
+    pagescan_options_free(options);
+    return status == PAGESCAN_STATUS_OK ? 0 : 1;
+}
+```
+
+Link it with `-lpagescan` (Windows: `pagescan.dll.lib`, with `pagescan.dll`
+next to the program).
+
+### Thread safety
+
+- `pagescan_list_scanners` and `pagescan_scan` block the calling thread, so
+  call them from a worker thread, never from a UI thread. Callbacks run on
+  the thread that called `pagescan_scan`.
+- `pagescan_cancel()`, `pagescan_stuck_driver_threads()` and
+  `pagescan_last_error()` may be called from any thread, including from a
+  callback. The error message is per thread.
+- A handle may be moved between threads. Two threads may read one handle at
+  the same time (the `_width`, `_pixels`, `_id` functions); changing or
+  freeing a handle needs exclusive access. Never use a handle while or after
+  another thread frees it. `pagescan_scan` copies the options when it
+  starts, so they may be freed once it returns.
+- One scan at a time. A second `pagescan_scan` while one runs fails with an
+  error; do not call `pagescan_scan` or `pagescan_list_scanners` from inside
+  a callback.
+- macOS: as for Python, `pagescan_scan` must run on the main thread, with
+  `pagescan_options_set_app_events(options, true)` in a GUI app, and
+  `pagescan_list_scanners` may run on any thread. See [Threading](#threading).
+
+A worker-thread pattern (POSIX threads; use `_beginthreadex` on Windows):
+
+```c
+#include <pthread.h>
+
+struct Job {
+    char device_id[512];
+    void (*page_ready)(size_t number, const PagescanPage *page, void *ui);
+    void (*finished)(PagescanStatus status, const char *message, void *ui);
+    void *ui;
+};
+
+static int32_t forward_page(size_t number, const PagescanPage *page, void *user_data) {
+    struct Job *job = user_data;
+    job->page_ready(number, page, job->ui); /* queue a message to the UI thread; copy the page first */
+    return 0;
+}
+
+static void *scan_worker(void *arg) {
+    struct Job *job = arg;
+    PagescanOptions *options = NULL;
+    PagescanStatus status = pagescan_options_new(job->device_id, &options);
+    if (status == PAGESCAN_STATUS_OK) {
+        status = pagescan_scan(options, NULL, forward_page, job, NULL);
+        pagescan_options_free(options);
+    }
+    job->finished(status, pagescan_last_error(), job->ui); /* copy the message */
+    return NULL;
+}
+
+/* UI thread: start with pthread_create(&thread, NULL, scan_worker, job);
+ * the Stop button calls pagescan_cancel(). */
 ```
 
 ## Using it as a Rust library
 
 ```toml
 [dependencies]
-pagescan = { git = "https://github.com/PneumaSolutions/pagescan" }
+pagescan = { git = "https://github.com/PneumaSolutions/pagescan" }  # the crate is crates/pagescan
 ```
 
 ```rust
@@ -213,10 +340,12 @@ Timeouts and hung drivers: on Windows and Linux the driver runs on a thread
 of its own. If it has not stopped 30 seconds after the timeout or a cancel,
 `scan` returns the pages it has with an error, and leaves that thread
 behind (`stuck_driver_threads()` counts such threads). On Linux a later
-scan or `list` then waits about 10 seconds for SANE and fails with an error
+scan or `list_scanners` then waits about 10 seconds for SANE and fails with an error
 saying an earlier scan is still waiting for the driver.
 
-Threading: on Windows the library runs each operation on its own thread
+### Threading
+
+On Windows the library runs each operation on its own thread
 with its own COM apartment, so you can call it from any thread. On macOS,
 call `scan` **from the main thread**. ImageCaptureCore delivers its
 callbacks there, with no way to choose another thread, and the library runs
@@ -237,45 +366,49 @@ start another scan meanwhile).
 **Windows: "WIA 1.0 vs 2.0."** Windows has two scanner interfaces. Some
 devices only appear through one of them. For example, the built-in eSCL
 driver for network scanners was invisible to WIA 2.0 on a test machine until
-it had been used once, while WIA 1.0 saw it immediately. `pagescan` asks
+it had been used once, while WIA 1.0 saw it immediately. pagescan asks
 both, merges the results, and scans through WIA 2.0 when it can open the
 device, falling back to WIA 1.0 otherwise. Set the environment variable
 `PAGESCAN_DEBUG=1` to print which interface was used on stderr.
 
 **Windows: network (eSCL) scanners.** Make sure the scanner shows up in
 Settings > Bluetooth & devices > Printers & scanners. Right after a scan, a
-network scanner may answer "busy" for a few seconds. `pagescan` retries for
+network scanner may answer "busy" for a few seconds. pagescan retries for
 about 15 seconds before reporting "The scanner is busy."
 
 **Windows: nothing listed.** Check that the "Windows Image Acquisition
 (WIA)" service (`stisvc`) is running and that Windows' own Scan app can see
 the scanner.
 
-**macOS: permissions.** Scanners do not need camera permission, and a
-command-line tool needs no Info.plist or `NSCameraUsageDescription` to use
-ImageCaptureCore for scanners. Network scanners are found over Bonjour. On
-macOS 15 and later, the Local Network privacy setting may apply to the *app*
-that starts `pagescan` (your Python app, Terminal, or an IDE). If network
+**macOS: permissions.** Scanners do not need camera permission.
+ImageCaptureCore runs in your app's own process, run loop and permission
+context, which is why there is no separate helper program: the app that
+embeds pagescan is the one macOS asks. Network scanners are found over
+Bonjour. On macOS 15 and later, the Local Network privacy setting may apply
+to that *app* (your py2app or PyInstaller bundle, Terminal, or an IDE). If network
 scanners do not appear, check System Settings > Privacy & Security > Local
 Network for that app. USB scanners are not affected.
 
 **macOS: scanner not found.** Check that Image Capture.app or Preview
 (File > Import from Scanner) can see it. If the scanner needs a vendor
-driver, install it first. `list` waits about 3 seconds after local devices
+driver, install it first. listing waits about 3 seconds after local devices
 are listed so network scanners can appear; slow networks may need a second
 try.
 
 **macOS: "cannot be opened because the developer cannot be verified."**
-Builds from CI are ad-hoc signed, not notarized. After checking where the
-file came from, remove the quarantine flag with
-`xattr -d com.apple.quarantine pagescan`, or build from source.
+The wheels and the dylib from CI are not code-signed or notarized. Sign
+them as part of your app (`codesign` the bundled `_native.abi3.so` or
+`libpagescan.dylib` with the app's identity), or build from source. A file
+downloaded in a browser carries a quarantine flag; `xattr -d
+com.apple.quarantine FILE` removes it once you trust where it came from.
 
 **Linux: "Scanning needs SANE".** Install SANE: `sudo apt install libsane1
 sane-utils sane-airscan` (Debian, Ubuntu), `sudo dnf install sane-backends
 sane-airscan` (Fedora). `scanimage -L` should then list the scanner; if it
-does not, pagescan will not see it either. The error has the code
-`sane_missing` in JSON and `ErrorKind::SaneMissing` in the library. A program
-using the library looks for SANE once, so restart it after installing SANE.
+does not, pagescan will not see it either. The error is
+`SaneMissingError` (Python), `PAGESCAN_STATUS_SANE_MISSING` (C) or
+`ErrorKind::SaneMissing` (Rust). A program looks for SANE once, so restart it
+after installing SANE.
 
 **Linux: threading.** SANE is not reentrant, so the library runs one SANE
 operation at a time (others wait, for at most about 10 seconds). Listing
@@ -292,17 +425,17 @@ thread only if the scan has not stopped 5 seconds later.
 
 Please report results with your OS version and scanner model. Pneuma's full release QA plan, with test cases and release gates, is in [docs/qa-plan.md](docs/qa-plan.md).
 
-- [ ] `list` finds a USB scanner (Windows, macOS)
-- [ ] `list` finds a network/eSCL scanner (Windows: done; macOS)
+- [ ] Listing finds a USB scanner (Windows, macOS)
+- [ ] Listing finds a network/eSCL scanner (Windows: done; macOS)
 - [ ] Flatbed scan at 150, 300 and 600 DPI, color and gray; the full page comes through
 - [ ] PNG, JPEG and PDF output open correctly; PDF page size matches the paper
 - [ ] Unsupported DPI gives an error listing the supported values
 - [ ] Feeder scan of several pages, in order
 - [ ] Duplex feeder scan
 - [ ] Paper jam or empty feeder mid-scan: finished pages are saved, error is reported
-- [ ] `cancel` on stdin stops a scan; finished pages are saved
-- [ ] `--timeout` stops a stuck scan
-- [ ] Library use from a GUI app's main thread (macOS)
+- [ ] `cancel()` stops a scan; finished pages are kept
+- [ ] The timeout stops a stuck scan
+- [ ] Python or C from a GUI app on macOS: `scan` on the main thread with `app_events`, window stays responsive, Stop works, permissions prompts appear for the app
 
 ## Origin and credits
 

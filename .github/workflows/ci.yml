@@ -22,9 +22,11 @@ jobs:
           - name: Windows x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
+            msvc: x64
           - name: Windows arm64
             os: windows-11-arm
             target: aarch64-pc-windows-msvc
+            msvc: arm64
           - name: macOS arm64
             os: macos-latest
             target: aarch64-apple-darwin
@@ -46,25 +48,27 @@ jobs:
       - name: Install Rosetta
         if: matrix.target == 'x86_64-apple-darwin'
         run: softwareupdate --install-rosetta --agree-to-license || true
+      # The Python extension is built and tested by the "python" job, with
+      # maturin, so cargo skips it here.
       - name: Build
-        run: cargo build --locked --all-targets --target ${{ matrix.target }}
+        run: cargo build --locked --workspace --exclude pagescan-py --all-targets --target ${{ matrix.target }}
       - name: Test
-        run: cargo test --locked --target ${{ matrix.target }}
+        run: cargo test --locked --workspace --exclude pagescan-py --target ${{ matrix.target }}
       - name: Clippy
-        run: cargo clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
-      - name: CLI smoke test
-        shell: bash
+        run: cargo clippy --locked --workspace --exclude pagescan-py --all-targets --target ${{ matrix.target }} -- -D warnings
+      # On Unix the same program runs from `cargo test` (tests/c_smoke.rs).
+      - name: C program against the DLL (MSVC)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: ${{ matrix.msvc }}
+      - name: Build and run the C program
+        if: runner.os == 'Windows'
+        shell: cmd
         run: |
-          exe=target/${{ matrix.target }}/debug/pagescan
-          "$exe" --version
-          # Bad arguments must still print JSON and exit 2.
-          set +e
-          out=$("$exe" scan --out x)
-          code=$?
-          set -e
-          echo "$out"
-          test "$code" = 2
-          echo "$out" | grep -q '"ok":false'
+          set OUT=target\${{ matrix.target }}\debug
+          cl /nologo /W3 /WX /D_CRT_SECURE_NO_WARNINGS /Icrates\pagescan-ffi\include crates\pagescan-ffi\tests\c\smoke.c /Fe:%OUT%\smoke.exe /Fo:%OUT%\smoke.obj %OUT%\pagescan.dll.lib
+          %OUT%\smoke.exe
 
   linux:
     name: Test (Linux, SANE test backend)
@@ -74,21 +78,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
-      - name: Build and test without SANE installed
+      - name: Install maturin and pytest
+        run: pip install maturin pytest
+      - name: Build the wheel and install it
+        run: |
+          maturin build --locked --manifest-path crates/pagescan-py/Cargo.toml --out dist
+          pip install dist/*.whl
+      - name: Without SANE installed
         # The "sane_missing" path: SANE is not on the runner yet.
         run: |
-          cargo build --locked --all-targets
-          set +e
-          out=$(target/debug/pagescan list)
-          code=$?
-          set -e
-          echo "$out"
-          test "$code" = 1
-          echo "$out" | grep -q '"code":"sane_missing"'
+          PAGESCAN_EXPECT_SANE_MISSING=1 python -m pytest -q crates/pagescan-py/tests
+          cargo test --locked -p pagescan-ffi
       - name: Install SANE
         run: |
           sudo apt-get update
@@ -99,18 +106,12 @@ jobs:
           echo "SANE_CONFIG_DIR=$RUNNER_TEMP/sane" >> "$GITHUB_ENV"
           echo "PAGESCAN_SANE_TEST=1" >> "$GITHUB_ENV"
       - name: Test (including the SANE test backend)
-        run: cargo test --locked
+        run: cargo test --locked --workspace --exclude pagescan-py
       - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: CLI against the SANE test backend
-        run: |
-          exe=target/debug/pagescan
-          "$exe" list | tee list.json
-          grep -q '"id":"test:0"' list.json
-          "$exe" scan --device test:0 --dpi 75 --gray --source feeder --out "$RUNNER_TEMP/out" | tee scan.json
-          grep -q '"pages":10' scan.json
-          grep -q '"ok":true' scan.json
-      - name: CLI against a simulated eSCL network scanner (sane-airscan)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Python against the SANE test backend
+        run: python -m pytest -q crates/pagescan-py/tests
+      - name: Python against a simulated eSCL network scanner (sane-airscan)
         run: |
           python3 -I tests/escl/fake_escl.py 18765 3 &
           sleep 1
@@ -118,15 +119,41 @@ jobs:
           mkdir -p "$conf"
           echo airscan > "$conf/dll.conf"
           printf '[devices]\n"Fake eSCL" = http://127.0.0.1:18765/eSCL, eSCL\n[options]\ndiscovery = disable\n' > "$conf/airscan.conf"
-          export SANE_CONFIG_DIR="$conf"
-          exe=target/debug/pagescan
-          "$exe" list | tee list.json
-          grep -q '"duplex":true' list.json
-          id=$(python3 -c 'import json; print(json.load(open("list.json"))["scanners"][0]["id"])')
-          "$exe" scan --device "$id" --dpi 150 --gray --source feeder --duplex --out "$RUNNER_TEMP/escl" | tee escl.json
-          grep -q '"pages":6' escl.json
-          "$exe" scan --device "$id" --dpi 150 --gray --source flatbed --out "$RUNNER_TEMP/escl-flatbed" | tee flatbed.json
-          grep -q '"pages":1' flatbed.json
+          SANE_CONFIG_DIR="$conf" PAGESCAN_ESCL=1 python -m pytest -q crates/pagescan-py/tests/test_escl.py
+      - name: The committed C header is up to date
+        run: git diff --exit-code -- crates/pagescan-ffi/include
+
+  python:
+    name: Python ${{ matrix.python }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+        python: ["3.9", "3.13"]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - run: pip install maturin pytest
+      # One abi3 wheel serves every Python from 3.9 on; install the wheel
+      # itself, as a user would, and run the tests that need no scanner.
+      - name: Build and install the wheel
+        shell: bash
+        run: |
+          maturin build --locked --manifest-path crates/pagescan-py/Cargo.toml --out dist
+          pip install dist/*.whl
+      - name: Test
+        run: python -m pytest -q crates/pagescan-py/tests
 
   fmt:
     name: Rustfmt
@@ -137,7 +164,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup component add rustfmt
-      - run: cargo fmt --check
+      - run: cargo fmt --all --check
 
   deny:
     name: Dependencies (cargo-deny)

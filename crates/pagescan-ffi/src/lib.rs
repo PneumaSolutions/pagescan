@@ -1,0 +1,1083 @@
+//! C API for `pagescan`: a shared library and a generated header
+//! (`include/pagescan.h`, made by cbindgen).
+//!
+//! # Conventions
+//!
+//! * **Handles are opaque.** Whatever a function hands out through an out
+//!   pointer or returns is owned by the caller and released with the matching
+//!   `_free` function. Freeing NULL does nothing. Strings and buffers that
+//!   are returned *borrowed* say so and live as long as the handle they came
+//!   from.
+//! * **Errors.** Fallible functions return a [`PagescanStatus`]. After one
+//!   returns anything but `PAGESCAN_STATUS_OK`, [`pagescan_last_error`] gives
+//!   a message for the calling thread. Out pointers are set to NULL first.
+//! * **Panics never cross the boundary.** Every `extern "C"` function runs
+//!   inside `catch_unwind`; a panic becomes `PAGESCAN_STATUS_PANIC` (or a
+//!   NULL/zero return) and a last-error message. This needs the default
+//!   `panic = "unwind"`; do not build the library with `panic = "abort"`.
+//! * **Callbacks** get the caller's `user_data` pointer back untouched. They
+//!   run on the thread that called [`pagescan_scan`]. They must not unwind
+//!   (C++ exceptions, `longjmp`) out of the callback, and must not call
+//!   [`pagescan_scan`] or [`pagescan_list_scanners`]. They may call
+//!   [`pagescan_cancel`] or return nonzero to stop the scan.
+//! * **Threads.** Blocking calls ([`pagescan_list_scanners`],
+//!   [`pagescan_scan`]) block the calling thread: make them from a worker
+//!   thread, never from a UI thread. [`pagescan_cancel`] and
+//!   [`pagescan_last_error`] are safe from any thread (the error message is
+//!   per thread). A handle may be used from any thread, but not from two at
+//!   once unless both only read it; freeing, or changing options, needs
+//!   exclusive access. Nothing may use a handle after, or while, it is freed.
+#![allow(clippy::missing_safety_doc)]
+
+use std::{
+    cell::RefCell,
+    ffi::{CStr, CString, c_char, c_void},
+    panic::{AssertUnwindSafe, catch_unwind},
+    ptr,
+    time::Duration,
+};
+
+use image::DynamicImage;
+use pagescan_core as core;
+
+/// Result of a call.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PagescanStatus {
+    /// Success.
+    Ok = 0,
+    /// A scanner or driver error, or a failure to encode or allocate. The
+    /// last-error message says what happened.
+    Error = 1,
+    /// Linux: the SANE library is not installed, so no scanner can be used.
+    SaneMissing = 2,
+    /// A NULL pointer, an out-of-range value, or text that is not UTF-8.
+    InvalidArgument = 3,
+    /// A bug inside the library panicked; the call was abandoned.
+    Panic = 4,
+}
+
+/// What a progress callback is reporting.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PagescanProgressKind {
+    /// `value` is the percent (0 to 100) of the current page transferred.
+    Percent = 0,
+    /// A page finished; `value` is its 1-based position.
+    PageDone = 1,
+    /// Data is arriving for a page of unknown size; `value` is 0.
+    Receiving = 2,
+    /// A kind added in a later version; `value` is 0. Ignore it.
+    Unknown = 3,
+}
+
+/// Source kinds: [`pagescan_options_set_source`] and
+/// [`pagescan_devices_source_kind`].
+pub const PAGESCAN_SOURCE_AUTO: i32 = 0;
+pub const PAGESCAN_SOURCE_FLATBED: i32 = 1;
+pub const PAGESCAN_SOURCE_FEEDER: i32 = 2;
+/// A source ID given as text (see [`pagescan_devices_source_id`]).
+pub const PAGESCAN_SOURCE_ID: i32 = 3;
+/// Color modes: [`pagescan_options_set_color`].
+pub const PAGESCAN_COLOR_COLOR: i32 = 0;
+pub const PAGESCAN_COLOR_GRAY: i32 = 1;
+
+/// Longest accepted timeout, in milliseconds (one day).
+const MAXIMUM_TIMEOUT_MS: u64 = 86_400_000;
+
+/// Called for each progress event while a scan runs. Return 0 to go on, or
+/// nonzero to cancel the scan.
+pub type PagescanProgressCallback = Option<
+    unsafe extern "C" fn(kind: PagescanProgressKind, value: i32, user_data: *mut c_void) -> i32,
+>;
+
+/// Called for each finished page, in order. `page` is borrowed: it is valid
+/// only until the callback returns, and must not be freed. Copy what is
+/// needed, or keep the page with [`pagescan_page_clone`]. Return 0 to go on,
+/// or nonzero to cancel the scan.
+pub type PagescanPageCallback = Option<
+    unsafe extern "C" fn(number: usize, page: *const PagescanPage, user_data: *mut c_void) -> i32,
+>;
+
+// ---------------------------------------------------------------------------
+// Errors and panics
+
+thread_local! {
+    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
+}
+
+/// A C string from text, dropping any interior NUL.
+fn c_string(text: &str) -> CString {
+    CString::new(text.replace('\0', "")).unwrap_or_default()
+}
+
+fn set_error(message: &str) {
+    // `try_with`: during thread exit the slot may already be gone.
+    let _ = LAST_ERROR.try_with(|slot| *slot.borrow_mut() = c_string(message));
+}
+
+fn fail(status: PagescanStatus, message: &str) -> PagescanStatus {
+    set_error(message);
+    status
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    let detail = payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown cause".to_owned());
+    format!("Internal error (a panic in pagescan): {detail}")
+}
+
+/// Run `body`; a panic becomes `on_panic` and a last-error message.
+fn guard<T>(on_panic: T, body: impl FnOnce() -> T) -> T {
+    match catch_unwind(AssertUnwindSafe(body)) {
+        Ok(value) => value,
+        Err(payload) => {
+            set_error(&panic_message(payload.as_ref()));
+            // The payload is dropped here, outside any further unwinding.
+            drop(payload);
+            on_panic
+        }
+    }
+}
+
+fn guard_status(body: impl FnOnce() -> PagescanStatus) -> PagescanStatus {
+    guard(PagescanStatus::Panic, body)
+}
+
+fn scan_failure(error: &core::ScanError) -> PagescanStatus {
+    let status = if error.kind == core::ErrorKind::SaneMissing {
+        PagescanStatus::SaneMissing
+    } else {
+        PagescanStatus::Error
+    };
+    fail(status, &error.message)
+}
+
+/// Borrow a NUL-terminated UTF-8 string from the caller.
+///
+/// # Safety
+/// `text` is NULL or points to a NUL-terminated string that stays valid
+/// for the call.
+unsafe fn read_text<'a>(text: *const c_char, what: &str) -> Result<&'a str, PagescanStatus> {
+    if text.is_null() {
+        return Err(fail(
+            PagescanStatus::InvalidArgument,
+            &format!("{what} is NULL."),
+        ));
+    }
+    // SAFETY: non-NULL and NUL-terminated, by this function's contract.
+    unsafe { CStr::from_ptr(text) }.to_str().map_err(|_| {
+        fail(
+            PagescanStatus::InvalidArgument,
+            &format!("{what} is not valid UTF-8."),
+        )
+    })
+}
+
+/// The message for the last failed call on this thread, or "" if there has
+/// been none. Borrowed: valid until the next failing call on this thread.
+/// Never NULL.
+#[unsafe(no_mangle)]
+pub extern "C" fn pagescan_last_error() -> *const c_char {
+    guard(c"".as_ptr(), || {
+        LAST_ERROR
+            .try_with(|slot| slot.borrow().as_ptr())
+            .unwrap_or(c"".as_ptr())
+    })
+}
+
+/// The library version as text, such as "0.1.0". Static; never NULL.
+#[unsafe(no_mangle)]
+pub extern "C" fn pagescan_version() -> *const c_char {
+    concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
+}
+
+// ---------------------------------------------------------------------------
+// Devices
+
+struct SourceInfo {
+    id: CString,
+    kind: i32,
+    duplex: bool,
+}
+
+struct DeviceInfo {
+    id: CString,
+    name: CString,
+    error: Option<CString>,
+    sources: Vec<SourceInfo>,
+}
+
+/// The scanners found by [`pagescan_list_scanners`]. Opaque.
+pub struct PagescanDevices {
+    devices: Vec<DeviceInfo>,
+}
+
+fn device(devices: *const PagescanDevices, index: usize) -> Option<&'static DeviceInfo> {
+    // SAFETY: the caller passes a live handle or NULL (the API contract), and
+    // the data lives until the handle is freed, which the caller must not do
+    // while it still uses what it borrowed.
+    unsafe { devices.as_ref() }?.devices.get(index)
+}
+
+/// Find scanners and their sources. Blocks, possibly for many seconds: call
+/// it from a worker thread. On `PAGESCAN_STATUS_OK`, `*out` is a handle to
+/// free with [`pagescan_devices_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_list_scanners(out: *mut *mut PagescanDevices) -> PagescanStatus {
+    guard_status(|| {
+        if out.is_null() {
+            return fail(PagescanStatus::InvalidArgument, "out is NULL.");
+        }
+        // SAFETY: `out` is non-NULL and writable, by contract.
+        unsafe { *out = ptr::null_mut() };
+        let found = match core::list_scanners() {
+            Ok(found) => found,
+            Err(e) => return scan_failure(&e),
+        };
+        let devices = found
+            .into_iter()
+            .map(|d| DeviceInfo {
+                id: c_string(&d.id),
+                name: c_string(&d.name),
+                error: d.error.as_deref().map(c_string),
+                sources: d
+                    .sources
+                    .into_iter()
+                    .map(|s| SourceInfo {
+                        id: c_string(&s.id),
+                        kind: match s.kind {
+                            core::SourceKind::Feeder => PAGESCAN_SOURCE_FEEDER,
+                            _ => PAGESCAN_SOURCE_FLATBED,
+                        },
+                        duplex: s.duplex,
+                    })
+                    .collect(),
+            })
+            .collect();
+        // SAFETY: as above.
+        unsafe { *out = Box::into_raw(Box::new(PagescanDevices { devices })) };
+        PagescanStatus::Ok
+    })
+}
+
+/// Release a device list and every string borrowed from it. NULL is fine.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_devices_free(devices: *mut PagescanDevices) {
+    guard((), || {
+        if !devices.is_null() {
+            // SAFETY: made by Box::into_raw in pagescan_list_scanners and, by
+            // contract, not freed before.
+            drop(unsafe { Box::from_raw(devices) });
+        }
+    });
+}
+
+/// How many scanners the list holds (0 for NULL).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_devices_count(devices: *const PagescanDevices) -> usize {
+    guard(0, || {
+        // SAFETY: a live handle or NULL, by contract.
+        unsafe { devices.as_ref() }.map_or(0, |d| d.devices.len())
+    })
+}
+
+/// The scanner's ID, to pass to [`pagescan_options_new`]. Borrowed from the
+/// list. NULL if `index` is out of range.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_devices_id(
+    devices: *const PagescanDevices,
+    index: usize,
+) -> *const c_char {
+    guard(ptr::null(), || {
+        device(devices, index).map_or(ptr::null(), |d| d.id.as_ptr())
+    })
+}
+
+/// The scanner's display name. Borrowed from the list. NULL if out of range.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_devices_name(
+    devices: *const PagescanDevices,
+    index: usize,
+) -> *const c_char {
+    guard(ptr::null(), || {
+        device(devices, index).map_or(ptr::null(), |d| d.name.as_ptr())
+    })
+}
+
+/// Why this scanner's sources could not be read, or NULL if they could (or
+/// `index` is out of range). Borrowed from the list.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_devices_error(
+    devices: *const PagescanDevices,
+    index: usize,
+) -> *const c_char {
+    guard(ptr::null(), || {
+        device(devices, index)
+            .and_then(|d| d.error.as_ref())
+            .map_or(ptr::null(), |e| e.as_ptr())
+    })
+}
+
+/// How many sources the scanner has (0 if out of range).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_devices_source_count(
+    devices: *const PagescanDevices,
+    index: usize,
+) -> usize {
+    guard(0, || device(devices, index).map_or(0, |d| d.sources.len()))
+}
+
+fn source(
+    devices: *const PagescanDevices,
+    index: usize,
+    source: usize,
+) -> Option<&'static SourceInfo> {
+    device(devices, index)?.sources.get(source)
+}
+
+/// A source's ID, to pass to [`pagescan_options_set_source`] with
+/// `PAGESCAN_SOURCE_ID`. Borrowed from the list. NULL if out of range.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_devices_source_id(
+    devices: *const PagescanDevices,
+    index: usize,
+    source_index: usize,
+) -> *const c_char {
+    guard(ptr::null(), || {
+        source(devices, index, source_index).map_or(ptr::null(), |s| s.id.as_ptr())
+    })
+}
+
+/// A source's kind: `PAGESCAN_SOURCE_FLATBED` or `PAGESCAN_SOURCE_FEEDER`
+/// (-1 if out of range).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_devices_source_kind(
+    devices: *const PagescanDevices,
+    index: usize,
+    source_index: usize,
+) -> i32 {
+    guard(-1, || {
+        source(devices, index, source_index).map_or(-1, |s| s.kind)
+    })
+}
+
+/// Whether a source can scan both sides (false if out of range).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_devices_source_duplex(
+    devices: *const PagescanDevices,
+    index: usize,
+    source_index: usize,
+) -> bool {
+    guard(false, || {
+        source(devices, index, source_index).is_some_and(|s| s.duplex)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Options
+
+/// Scan settings. Opaque.
+pub struct PagescanOptions {
+    options: core::ScanOptions,
+}
+
+/// Make scan options for a scanner ID (from [`pagescan_devices_id`]) with the
+/// defaults: automatic source, 300 DPI, color, one side, a 900 s inactivity
+/// timeout. `*out` is freed with [`pagescan_options_free`]. The ID is copied.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_options_new(
+    device_id: *const c_char,
+    out: *mut *mut PagescanOptions,
+) -> PagescanStatus {
+    guard_status(|| {
+        if out.is_null() {
+            return fail(PagescanStatus::InvalidArgument, "out is NULL.");
+        }
+        // SAFETY: non-NULL and writable, by contract.
+        unsafe { *out = ptr::null_mut() };
+        // SAFETY: NUL-terminated or NULL, by contract.
+        let id = match unsafe { read_text(device_id, "device_id") } {
+            Ok(id) => id,
+            Err(status) => return status,
+        };
+        let options = Box::new(PagescanOptions {
+            options: core::ScanOptions::new(id),
+        });
+        // SAFETY: as above.
+        unsafe { *out = Box::into_raw(options) };
+        PagescanStatus::Ok
+    })
+}
+
+/// Release options. NULL is fine.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_options_free(options: *mut PagescanOptions) {
+    guard((), || {
+        if !options.is_null() {
+            // SAFETY: made by Box::into_raw in pagescan_options_new and, by
+            // contract, not freed before.
+            drop(unsafe { Box::from_raw(options) });
+        }
+    });
+}
+
+fn options_mut<'a>(
+    options: *mut PagescanOptions,
+) -> Result<&'a mut core::ScanOptions, PagescanStatus> {
+    // SAFETY: a live handle or NULL, with exclusive access, by contract.
+    unsafe { options.as_mut() }
+        .map(|o| &mut o.options)
+        .ok_or_else(|| fail(PagescanStatus::InvalidArgument, "options is NULL."))
+}
+
+/// Choose the paper source: `PAGESCAN_SOURCE_AUTO`, `_FLATBED`, `_FEEDER`, or
+/// `PAGESCAN_SOURCE_ID` with `id` a source ID (copied). `id` is ignored for
+/// the other kinds and may be NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_options_set_source(
+    options: *mut PagescanOptions,
+    kind: i32,
+    id: *const c_char,
+) -> PagescanStatus {
+    guard_status(|| {
+        let options = match options_mut(options) {
+            Ok(o) => o,
+            Err(status) => return status,
+        };
+        options.source = match kind {
+            PAGESCAN_SOURCE_AUTO => core::SourceChoice::Auto,
+            PAGESCAN_SOURCE_FLATBED => core::SourceChoice::Flatbed,
+            PAGESCAN_SOURCE_FEEDER => core::SourceChoice::Feeder,
+            PAGESCAN_SOURCE_ID => {
+                // SAFETY: NUL-terminated or NULL, by contract.
+                match unsafe { read_text(id, "id") } {
+                    Ok(id) => core::SourceChoice::Id(id.to_owned()),
+                    Err(status) => return status,
+                }
+            }
+            _ => return fail(PagescanStatus::InvalidArgument, "Unknown source kind."),
+        };
+        PagescanStatus::Ok
+    })
+}
+
+/// Set the resolution. The range (50 to 1200) is checked when scanning.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_options_set_dpi(
+    options: *mut PagescanOptions,
+    dpi: u32,
+) -> PagescanStatus {
+    guard_status(|| match options_mut(options) {
+        Ok(o) => {
+            o.dpi = dpi;
+            PagescanStatus::Ok
+        }
+        Err(status) => status,
+    })
+}
+
+/// Set the color mode: `PAGESCAN_COLOR_COLOR` or `PAGESCAN_COLOR_GRAY`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_options_set_color(
+    options: *mut PagescanOptions,
+    color: i32,
+) -> PagescanStatus {
+    guard_status(|| {
+        let options = match options_mut(options) {
+            Ok(o) => o,
+            Err(status) => return status,
+        };
+        options.color = match color {
+            PAGESCAN_COLOR_COLOR => core::ColorMode::Color,
+            PAGESCAN_COLOR_GRAY => core::ColorMode::Gray,
+            _ => return fail(PagescanStatus::InvalidArgument, "Unknown color mode."),
+        };
+        PagescanStatus::Ok
+    })
+}
+
+/// Scan both sides (feeder only).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_options_set_duplex(
+    options: *mut PagescanOptions,
+    duplex: bool,
+) -> PagescanStatus {
+    guard_status(|| match options_mut(options) {
+        Ok(o) => {
+            o.duplex = duplex;
+            PagescanStatus::Ok
+        }
+        Err(status) => status,
+    })
+}
+
+/// Set the inactivity timeout, in milliseconds: 1 to 86 400 000. The scan
+/// gives up when the driver has delivered nothing for this long.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_options_set_timeout_ms(
+    options: *mut PagescanOptions,
+    milliseconds: u64,
+) -> PagescanStatus {
+    guard_status(|| {
+        let options = match options_mut(options) {
+            Ok(o) => o,
+            Err(status) => return status,
+        };
+        if milliseconds == 0 || milliseconds > MAXIMUM_TIMEOUT_MS {
+            return fail(
+                PagescanStatus::InvalidArgument,
+                "The timeout must be from 1 to 86400000 milliseconds.",
+            );
+        }
+        options.timeout = Duration::from_millis(milliseconds);
+        PagescanStatus::Ok
+    })
+}
+
+/// macOS GUI apps that scan from the main thread: dispatch the app's pending
+/// events while the scan waits. Ignored elsewhere.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_options_set_app_events(
+    options: *mut PagescanOptions,
+    app_events: bool,
+) -> PagescanStatus {
+    guard_status(|| match options_mut(options) {
+        Ok(o) => {
+            o.app_events = app_events;
+            PagescanStatus::Ok
+        }
+        Err(status) => status,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Pages
+
+/// One scanned page, decoded. Opaque.
+pub struct PagescanPage {
+    image: DynamicImage,
+    /// True for a page the library owns (one passed to a callback, or held by
+    /// a result). Freeing such a page is refused, not honored.
+    borrowed: bool,
+}
+
+fn page<'a>(page: *const PagescanPage) -> Option<&'a PagescanPage> {
+    // SAFETY: a live handle or NULL, by contract.
+    unsafe { page.as_ref() }
+}
+
+/// A page's width in pixels (0 for NULL).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_page_width(page_handle: *const PagescanPage) -> u32 {
+    guard(0, || page(page_handle).map_or(0, |p| p.image.width()))
+}
+
+/// A page's height in pixels (0 for NULL).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_page_height(page_handle: *const PagescanPage) -> u32 {
+    guard(0, || page(page_handle).map_or(0, |p| p.image.height()))
+}
+
+/// Bytes per pixel: 3 for 8-bit color (R, G, B), 1 for 8-bit gray (0 for NULL).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_page_channels(page_handle: *const PagescanPage) -> u32 {
+    guard(0, || {
+        page(page_handle).map_or(0, |p| match p.image {
+            DynamicImage::ImageLuma8(_) => 1,
+            _ => 3,
+        })
+    })
+}
+
+/// The raw pixels, row by row with no padding: `width * height * channels`
+/// bytes, whose count is stored in `*length`. Borrowed from the page; valid
+/// until the page is freed. NULL (and `*length` 0) for NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_page_pixels(
+    page_handle: *const PagescanPage,
+    length: *mut usize,
+) -> *const u8 {
+    guard(ptr::null(), || {
+        let Some(p) = page(page_handle) else {
+            if !length.is_null() {
+                // SAFETY: writable when non-NULL, by contract.
+                unsafe { *length = 0 };
+            }
+            return ptr::null();
+        };
+        let bytes = p.image.as_bytes();
+        if !length.is_null() {
+            // SAFETY: as above.
+            unsafe { *length = bytes.len() };
+        }
+        bytes.as_ptr()
+    })
+}
+
+/// Copy a page so it can outlive its callback or result. Free the copy with
+/// [`pagescan_page_free`]. Returns NULL for NULL or when out of memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_page_clone(
+    page_handle: *const PagescanPage,
+) -> *mut PagescanPage {
+    guard(ptr::null_mut(), || {
+        page(page_handle).map_or(ptr::null_mut(), |p| {
+            Box::into_raw(Box::new(PagescanPage {
+                image: p.image.clone(),
+                borrowed: false,
+            }))
+        })
+    })
+}
+
+/// Free a page made by [`pagescan_page_clone`]. NULL is fine. A page that
+/// came from a callback or a result belongs to the library: freeing it does
+/// nothing, and sets the last error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_page_free(page_handle: *mut PagescanPage) {
+    guard((), || {
+        // SAFETY: a live handle or NULL, by contract.
+        let Some(p) = (unsafe { page_handle.as_ref() }) else {
+            return;
+        };
+        if p.borrowed {
+            set_error(
+                "A page from a callback or a result is owned by the library and was not freed.",
+            );
+            return;
+        }
+        // SAFETY: not borrowed, so made by Box::into_raw in
+        // pagescan_page_clone and, by contract, not freed before.
+        drop(unsafe { Box::from_raw(page_handle) });
+    });
+}
+
+/// Bytes in front of an encoded buffer, holding its length, so that
+/// [`pagescan_buffer_free`] needs no length from the caller to get right.
+/// Also the alignment of the allocation.
+const BUFFER_HEADER: usize = 16;
+
+fn buffer_layout(length: usize) -> Option<std::alloc::Layout> {
+    std::alloc::Layout::from_size_align(BUFFER_HEADER.checked_add(length)?, BUFFER_HEADER).ok()
+}
+
+/// Hand an encoded buffer to the caller.
+///
+/// # Safety
+/// `buffer` and `length` are writable.
+unsafe fn give_buffer(bytes: &[u8], buffer: *mut *mut u8, length: *mut usize) -> bool {
+    let Some(layout) = buffer_layout(bytes.len()) else {
+        return false;
+    };
+    // SAFETY: the layout's size is at least BUFFER_HEADER, so it is not zero.
+    let base = unsafe { std::alloc::alloc(layout) };
+    if base.is_null() {
+        return false;
+    }
+    // SAFETY: `base` is 16-aligned with room for the header (a usize) and
+    // `bytes.len()` more bytes, and the buffer and length are writable.
+    unsafe {
+        base.cast::<usize>().write(bytes.len());
+        let data = base.add(BUFFER_HEADER);
+        ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
+        *length = bytes.len();
+        *buffer = data;
+    }
+    true
+}
+
+fn encode(
+    page_handle: *const PagescanPage,
+    buffer: *mut *mut u8,
+    length: *mut usize,
+    encoder: impl FnOnce(&DynamicImage) -> Result<Vec<u8>, String>,
+) -> PagescanStatus {
+    if buffer.is_null() || length.is_null() {
+        return fail(PagescanStatus::InvalidArgument, "buffer or length is NULL.");
+    }
+    // SAFETY: both writable, checked non-NULL above.
+    unsafe {
+        *buffer = ptr::null_mut();
+        *length = 0;
+    }
+    let Some(p) = page(page_handle) else {
+        return fail(PagescanStatus::InvalidArgument, "page is NULL.");
+    };
+    match encoder(&p.image) {
+        Ok(bytes) => {
+            // SAFETY: both writable, checked above.
+            if unsafe { give_buffer(&bytes, buffer, length) } {
+                PagescanStatus::Ok
+            } else {
+                fail(PagescanStatus::Error, "Out of memory.")
+            }
+        }
+        Err(message) => fail(PagescanStatus::Error, &message),
+    }
+}
+
+/// Encode a page as a PNG file. On success `*buffer` and `*length` describe
+/// a buffer to release with [`pagescan_buffer_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_page_encode_png(
+    page_handle: *const PagescanPage,
+    buffer: *mut *mut u8,
+    length: *mut usize,
+) -> PagescanStatus {
+    guard_status(|| {
+        encode(page_handle, buffer, length, |image| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .map(|()| bytes.into_inner())
+                .map_err(|e| e.to_string())
+        })
+    })
+}
+
+/// Encode a page as a JPEG file tagged with `dpi`. See
+/// [`pagescan_page_encode_png`] for the buffer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_page_encode_jpeg(
+    page_handle: *const PagescanPage,
+    dpi: u32,
+    buffer: *mut *mut u8,
+    length: *mut usize,
+) -> PagescanStatus {
+    guard_status(|| {
+        encode(page_handle, buffer, length, |image| {
+            core::output::jpeg(image, dpi).map_err(|e| e.to_string())
+        })
+    })
+}
+
+/// Release a buffer from an encode function. NULL is fine. Pass only a
+/// pointer an encode function gave, once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_buffer_free(buffer: *mut u8) {
+    guard((), || {
+        if buffer.is_null() {
+            return;
+        }
+        // SAFETY: by contract, `buffer` came from give_buffer, so the header
+        // sits just before it and holds the length the layout was made from.
+        unsafe {
+            let base = buffer.sub(BUFFER_HEADER);
+            let length = base.cast::<usize>().read();
+            if let Some(layout) = buffer_layout(length) {
+                std::alloc::dealloc(base, layout);
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Scanning
+
+/// What a scan produced. Opaque.
+pub struct PagescanResult {
+    pages: Vec<PagescanPage>,
+    delivered: usize,
+}
+
+/// Release a scan result and the pages in it. NULL is fine.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_result_free(result: *mut PagescanResult) {
+    guard((), || {
+        if !result.is_null() {
+            // SAFETY: made by Box::into_raw in pagescan_scan and, by
+            // contract, not freed before.
+            drop(unsafe { Box::from_raw(result) });
+        }
+    });
+}
+
+/// How many pages the result keeps (0 for NULL). Zero when a page callback
+/// took them all.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_result_page_count(result: *const PagescanResult) -> usize {
+    guard(0, || {
+        // SAFETY: a live handle or NULL, by contract.
+        unsafe { result.as_ref() }.map_or(0, |r| r.pages.len())
+    })
+}
+
+/// How many pages were handed to the page callback (0 for NULL).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_result_delivered(result: *const PagescanResult) -> usize {
+    guard(0, || {
+        // SAFETY: as above.
+        unsafe { result.as_ref() }.map_or(0, |r| r.delivered)
+    })
+}
+
+/// A kept page. Borrowed from the result: do not free it; it is valid until
+/// the result is freed. NULL if out of range.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_result_page(
+    result: *const PagescanResult,
+    index: usize,
+) -> *const PagescanPage {
+    guard(ptr::null(), || {
+        // SAFETY: as above.
+        unsafe { result.as_ref() }
+            .and_then(|r| r.pages.get(index))
+            .map_or(ptr::null(), ptr::from_ref)
+    })
+}
+
+/// Scan pages. Blocks until the scan ends: call it from a worker thread.
+///
+/// `on_progress` and `on_page` may be NULL. Both run on this thread, with
+/// `user_data`, while the scan runs. With `on_page`, pages are handed over
+/// and not kept; without it they are kept in the result.
+///
+/// `options` is read once at the start and may be freed after the call
+/// returns. `out_result` may be NULL only if `on_page` is given. When the
+/// scan ran, `*out_result` is set even if the status is an error, and holds
+/// the pages finished before it (for example, before a feeder jam). Free it
+/// with [`pagescan_result_free`]. A cancelled scan ends with
+/// `PAGESCAN_STATUS_ERROR` and the message "The scan was cancelled."; the
+/// result holds the pages finished.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_scan(
+    options: *const PagescanOptions,
+    on_progress: PagescanProgressCallback,
+    on_page: PagescanPageCallback,
+    user_data: *mut c_void,
+    out_result: *mut *mut PagescanResult,
+) -> PagescanStatus {
+    guard_status(|| {
+        if !out_result.is_null() {
+            // SAFETY: writable when non-NULL, by contract.
+            unsafe { *out_result = ptr::null_mut() };
+        } else if on_page.is_none() {
+            return fail(
+                PagescanStatus::InvalidArgument,
+                "out_result may be NULL only when on_page is given.",
+            );
+        }
+        // SAFETY: a live handle or NULL, by contract.
+        let Some(options) = (unsafe { options.as_ref() }) else {
+            return fail(PagescanStatus::InvalidArgument, "options is NULL.");
+        };
+        let options = options.options.clone();
+
+        let progress = |event: core::Progress| {
+            let Some(callback) = on_progress else { return };
+            let (kind, value) = match event {
+                core::Progress::Percent(p) => (PagescanProgressKind::Percent, p),
+                core::Progress::PageDone(n) => (
+                    PagescanProgressKind::PageDone,
+                    i32::try_from(n).unwrap_or(i32::MAX),
+                ),
+                core::Progress::Receiving => (PagescanProgressKind::Receiving, 0),
+                _ => (PagescanProgressKind::Unknown, 0),
+            };
+            // SAFETY: the caller's function pointer, called on this thread
+            // with the caller's own pointer, as documented.
+            if unsafe { callback(kind, value, user_data) } != 0 {
+                core::cancel();
+            }
+        };
+        let outcome = match on_page {
+            Some(callback) => core::scan_with_pages(&options, progress, |number, image| {
+                let page = PagescanPage {
+                    image,
+                    borrowed: true,
+                };
+                // SAFETY: as above; `page` outlives the call.
+                if unsafe { callback(number, &raw const page, user_data) } != 0 {
+                    core::cancel();
+                }
+            }),
+            None => core::scan(&options, progress),
+        };
+
+        let status = outcome
+            .error
+            .as_ref()
+            .map_or(PagescanStatus::Ok, scan_failure);
+        if !out_result.is_null() {
+            let pages = outcome
+                .pages
+                .into_iter()
+                .map(|image| PagescanPage {
+                    image,
+                    borrowed: true,
+                })
+                .collect();
+            let result = Box::new(PagescanResult {
+                pages,
+                delivered: outcome.delivered,
+            });
+            // SAFETY: writable, checked above.
+            unsafe { *out_result = Box::into_raw(result) };
+        }
+        status
+    })
+}
+
+/// Ask a running scan to stop. The pages finished so far are kept. Does not
+/// block; safe from any thread, including a callback.
+#[unsafe(no_mangle)]
+pub extern "C" fn pagescan_cancel() {
+    guard((), core::cancel);
+}
+
+/// How many threads are still stuck in a scanner driver that a call gave up
+/// on. A program about to exit should not wait for them.
+#[unsafe(no_mangle)]
+pub extern "C" fn pagescan_stuck_driver_threads() -> usize {
+    guard(0, core::stuck_driver_threads)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn last_error() -> String {
+        // SAFETY: pagescan_last_error returns a valid NUL-terminated string.
+        unsafe { CStr::from_ptr(pagescan_last_error()) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    #[test]
+    fn null_arguments_are_refused_not_dereferenced() {
+        // SAFETY: the point of the test is that NULL is handled.
+        unsafe {
+            assert_eq!(
+                pagescan_list_scanners(ptr::null_mut()),
+                PagescanStatus::InvalidArgument
+            );
+            assert_eq!(
+                pagescan_options_new(ptr::null(), ptr::null_mut()),
+                PagescanStatus::InvalidArgument
+            );
+            assert_eq!(
+                pagescan_options_set_dpi(ptr::null_mut(), 300),
+                PagescanStatus::InvalidArgument
+            );
+            assert_eq!(
+                pagescan_scan(ptr::null(), None, None, ptr::null_mut(), ptr::null_mut()),
+                PagescanStatus::InvalidArgument
+            );
+            assert_eq!(pagescan_devices_count(ptr::null()), 0);
+            assert!(pagescan_devices_id(ptr::null(), 0).is_null());
+            assert_eq!(pagescan_page_width(ptr::null()), 0);
+            pagescan_devices_free(ptr::null_mut());
+            pagescan_options_free(ptr::null_mut());
+            pagescan_page_free(ptr::null_mut());
+            pagescan_result_free(ptr::null_mut());
+            pagescan_buffer_free(ptr::null_mut());
+        }
+        assert!(last_error().contains("NULL"));
+    }
+
+    #[test]
+    fn options_validate_their_input() {
+        let mut options = ptr::null_mut();
+        // SAFETY: valid pointers throughout.
+        unsafe {
+            assert_eq!(
+                pagescan_options_new(c"test:0".as_ptr(), &mut options),
+                PagescanStatus::Ok
+            );
+            assert_eq!(
+                pagescan_options_set_color(options, 7),
+                PagescanStatus::InvalidArgument
+            );
+            assert_eq!(
+                pagescan_options_set_source(options, 99, ptr::null()),
+                PagescanStatus::InvalidArgument
+            );
+            assert_eq!(
+                pagescan_options_set_source(options, PAGESCAN_SOURCE_ID, ptr::null()),
+                PagescanStatus::InvalidArgument
+            );
+            assert_eq!(
+                pagescan_options_set_timeout_ms(options, 0),
+                PagescanStatus::InvalidArgument
+            );
+            assert_eq!(
+                pagescan_options_set_timeout_ms(options, u64::MAX),
+                PagescanStatus::InvalidArgument
+            );
+            assert_eq!(
+                pagescan_options_set_source(options, PAGESCAN_SOURCE_ID, c"x".as_ptr()),
+                PagescanStatus::Ok
+            );
+            let bad = [0xffu8, 0];
+            assert_eq!(
+                pagescan_options_new(bad.as_ptr().cast(), &mut options),
+                PagescanStatus::InvalidArgument
+            );
+            assert!(options.is_null());
+        }
+    }
+
+    #[test]
+    fn out_of_range_dpi_is_an_error_with_a_message() {
+        let mut options = ptr::null_mut();
+        let mut result = ptr::null_mut();
+        // SAFETY: valid pointers throughout.
+        unsafe {
+            pagescan_options_new(c"nothing".as_ptr(), &mut options);
+            pagescan_options_set_dpi(options, 10);
+            let status = pagescan_scan(options, None, None, ptr::null_mut(), &mut result);
+            assert_eq!(status, PagescanStatus::Error);
+            assert!(!result.is_null());
+            assert_eq!(pagescan_result_page_count(result), 0);
+            pagescan_result_free(result);
+            pagescan_options_free(options);
+        }
+        assert!(last_error().contains("DPI"));
+    }
+
+    #[test]
+    fn a_panic_becomes_a_status_not_an_unwind() {
+        let status = guard_status(|| panic!("boom"));
+        assert_eq!(status, PagescanStatus::Panic);
+        assert!(last_error().contains("boom"));
+        assert_eq!(guard(5, || -> i32 { panic!("again") }), 5);
+    }
+
+    #[test]
+    fn pages_from_the_library_refuse_to_be_freed_and_clones_can_be() {
+        let page = PagescanPage {
+            image: DynamicImage::new_luma8(4, 3),
+            borrowed: true,
+        };
+        let page_ptr = &raw const page;
+        let (mut length, mut buffer, mut buffer_length) = (0usize, ptr::null_mut(), 0usize);
+        // SAFETY: `page` is live; the clone is a separate allocation.
+        unsafe {
+            assert_eq!(pagescan_page_width(page_ptr), 4);
+            assert_eq!(pagescan_page_channels(page_ptr), 1);
+            assert!(!pagescan_page_pixels(page_ptr, &mut length).is_null());
+            assert_eq!(length, 12);
+            pagescan_page_free(page_ptr.cast_mut());
+            assert!(last_error().contains("owned by the library"));
+            let copy = pagescan_page_clone(page_ptr);
+            assert_eq!(
+                pagescan_page_encode_png(copy, &mut buffer, &mut buffer_length),
+                PagescanStatus::Ok
+            );
+            assert!(buffer_length > 8);
+            assert_eq!(std::slice::from_raw_parts(buffer, 4), b"\x89PNG");
+            pagescan_buffer_free(buffer);
+            pagescan_page_free(copy);
+        }
+    }
+
+    #[test]
+    fn version_and_last_error_are_never_null() {
+        assert!(!pagescan_version().is_null());
+        assert!(!pagescan_last_error().is_null());
+    }
+}

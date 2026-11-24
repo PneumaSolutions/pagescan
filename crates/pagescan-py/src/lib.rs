@@ -1,0 +1,486 @@
+//! Python bindings for `pagescan` (PyO3, abi3).
+//!
+//! Every call that can block (listing scanners, scanning, encoding and saving
+//! pages) releases the GIL with [`Python::detach`] (called `allow_threads`
+//! before PyO3 0.26), so other Python threads keep running. The callbacks
+//! take the GIL again for as long as they run. The calls stay blocking:
+//! callers should make them from a worker thread, never from a UI thread.
+//!
+//! The compiled module is `pagescan._native`; `python/pagescan/__init__.py`
+//! re-exports it as `pagescan`.
+
+use std::{path::PathBuf, sync::Mutex, time::Duration};
+
+use image::DynamicImage;
+use pagescan_core as core;
+use pyo3::{
+    create_exception,
+    exceptions::{PyException, PyTypeError, PyValueError},
+    prelude::*,
+    types::{PyBytes, PyList},
+};
+
+create_exception!(
+    pagescan,
+    PagescanError,
+    PyException,
+    "Base class of every error pagescan raises on its own."
+);
+create_exception!(
+    pagescan,
+    ScanError,
+    PagescanError,
+    "A scanner or driver error. `pages` and `delivered` hold what was scanned before it."
+);
+create_exception!(
+    pagescan,
+    SaneMissingError,
+    ScanError,
+    "Linux: the SANE library is not installed, so no scanner can be used."
+);
+
+/// Longest accepted timeout, in seconds (one day).
+const MAXIMUM_TIMEOUT_SECONDS: f64 = 86_400.0;
+
+fn scan_error(py: Python<'_>, error: core::ScanError, pages: Vec<Page>, delivered: usize) -> PyErr {
+    let sane_missing = error.kind == core::ErrorKind::SaneMissing;
+    let err = if sane_missing {
+        SaneMissingError::new_err(error.message.clone())
+    } else {
+        ScanError::new_err(error.message.clone())
+    };
+    let value = err.value(py);
+    // Setting a plain attribute on a fresh exception instance cannot fail.
+    let _ = value.setattr("hresult", error.hresult);
+    let _ = value.setattr("code", error.kind.code());
+    let _ = value.setattr("delivered", delivered);
+    let _ = value.setattr("pages", pages);
+    err
+}
+
+/// A paper source on a scanner.
+#[pyclass(frozen, module = "pagescan")]
+#[derive(Clone)]
+struct Source {
+    #[pyo3(get)]
+    id: String,
+    /// `"flatbed"` or `"feeder"`.
+    #[pyo3(get)]
+    kind: &'static str,
+    #[pyo3(get)]
+    duplex: bool,
+}
+
+#[pymethods]
+impl Source {
+    fn __repr__(&self) -> String {
+        format!(
+            "Source(id={:?}, kind={:?}, duplex={})",
+            self.id,
+            self.kind,
+            if self.duplex { "True" } else { "False" }
+        )
+    }
+}
+
+/// A scanner.
+#[pyclass(frozen, module = "pagescan")]
+#[derive(Clone)]
+struct Device {
+    #[pyo3(get)]
+    id: String,
+    #[pyo3(get)]
+    name: String,
+    /// Why the sources could not be read, or `None`.
+    #[pyo3(get)]
+    error: Option<String>,
+    sources: Vec<Source>,
+}
+
+#[pymethods]
+impl Device {
+    #[getter]
+    fn sources(&self) -> Vec<Source> {
+        self.sources.clone()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Device(id={:?}, name={:?})", self.id, self.name)
+    }
+}
+
+fn kind_name(kind: core::SourceKind) -> &'static str {
+    match kind {
+        core::SourceKind::Feeder => "feeder",
+        _ => "flatbed",
+    }
+}
+
+impl From<core::Device> for Device {
+    fn from(device: core::Device) -> Self {
+        Self {
+            id: device.id,
+            name: device.name,
+            error: device.error,
+            sources: device
+                .sources
+                .into_iter()
+                .map(|s| Source {
+                    id: s.id,
+                    kind: kind_name(s.kind),
+                    duplex: s.duplex,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// One scanned page, decoded.
+#[pyclass(frozen, module = "pagescan")]
+struct Page {
+    image: DynamicImage,
+}
+
+#[pymethods]
+impl Page {
+    #[getter]
+    fn width(&self) -> u32 {
+        self.image.width()
+    }
+
+    #[getter]
+    fn height(&self) -> u32 {
+        self.image.height()
+    }
+
+    /// `"RGB"` (8-bit color) or `"L"` (8-bit gray).
+    #[getter]
+    fn mode(&self) -> &'static str {
+        match self.image {
+            DynamicImage::ImageLuma8(_) => "L",
+            _ => "RGB",
+        }
+    }
+
+    /// The raw pixels, row by row, one byte per channel.
+    fn tobytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, self.image.as_bytes())
+    }
+
+    /// The page as a PNG file.
+    fn to_png<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let encoded = py.detach(|| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            self.image
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .map(|()| bytes.into_inner())
+        });
+        let encoded = encoded.map_err(|e| PagescanError::new_err(e.to_string()))?;
+        Ok(PyBytes::new(py, &encoded))
+    }
+
+    /// The page as a JPEG file, tagged with `dpi`.
+    #[pyo3(signature = (dpi = 300))]
+    fn to_jpeg<'py>(&self, py: Python<'py>, dpi: u32) -> PyResult<Bound<'py, PyBytes>> {
+        let encoded = py
+            .detach(|| core::output::jpeg(&self.image, dpi))
+            .map_err(|e| PagescanError::new_err(e.to_string()))?;
+        Ok(PyBytes::new(py, &encoded))
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Page({}x{}, {})",
+            self.image.width(),
+            self.image.height(),
+            self.mode()
+        )
+    }
+}
+
+/// A progress event from a running scan.
+#[pyclass(frozen, module = "pagescan")]
+struct Progress {
+    /// `"percent"`, `"page_done"` or `"receiving"`.
+    #[pyo3(get)]
+    kind: &'static str,
+    /// The percent (0 to 100) or the 1-based page number; `None` for
+    /// `"receiving"`.
+    #[pyo3(get)]
+    value: Option<i64>,
+}
+
+#[pymethods]
+impl Progress {
+    fn __repr__(&self) -> String {
+        match self.value {
+            Some(v) => format!("Progress({:?}, {v})", self.kind),
+            None => format!("Progress({:?})", self.kind),
+        }
+    }
+}
+
+impl From<core::Progress> for Progress {
+    fn from(progress: core::Progress) -> Self {
+        match progress {
+            core::Progress::Percent(p) => Self {
+                kind: "percent",
+                value: Some(i64::from(p)),
+            },
+            core::Progress::PageDone(n) => Self {
+                kind: "page_done",
+                value: Some(i64::try_from(n).unwrap_or(i64::MAX)),
+            },
+            core::Progress::Receiving => Self {
+                kind: "receiving",
+                value: None,
+            },
+            _ => Self {
+                kind: "unknown",
+                value: None,
+            },
+        }
+    }
+}
+
+/// What a finished scan produced.
+#[pyclass(frozen, module = "pagescan")]
+struct ScanResult {
+    pages: Vec<Py<Page>>,
+    /// Pages handed to `on_page` instead of being kept in `pages`.
+    #[pyo3(get)]
+    delivered: usize,
+}
+
+#[pymethods]
+impl ScanResult {
+    #[getter]
+    fn pages<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        PyList::new(py, self.pages.iter().map(|p| p.clone_ref(py)))
+    }
+
+    #[getter]
+    fn page_count(&self) -> usize {
+        self.pages.len() + self.delivered
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ScanResult(pages={}, delivered={})",
+            self.pages.len(),
+            self.delivered
+        )
+    }
+}
+
+/// List scanners and their sources. Blocks; releases the GIL.
+#[pyfunction]
+fn list_scanners(py: Python<'_>) -> PyResult<Vec<Device>> {
+    match py.detach(core::list_scanners) {
+        Ok(devices) => Ok(devices.into_iter().map(Device::from).collect()),
+        Err(e) => Err(scan_error(py, e, Vec::new(), 0)),
+    }
+}
+
+fn parse_source(source: &str) -> core::SourceChoice {
+    match source {
+        "auto" => core::SourceChoice::Auto,
+        "flatbed" => core::SourceChoice::Flatbed,
+        "feeder" => core::SourceChoice::Feeder,
+        id => core::SourceChoice::Id(id.to_owned()),
+    }
+}
+
+fn parse_timeout(seconds: f64) -> PyResult<Duration> {
+    if seconds.is_finite() && seconds > 0.0 && seconds <= MAXIMUM_TIMEOUT_SECONDS {
+        Ok(Duration::from_secs_f64(seconds))
+    } else {
+        Err(PyValueError::new_err(format!(
+            "timeout must be more than 0 and at most {MAXIMUM_TIMEOUT_SECONDS} seconds"
+        )))
+    }
+}
+
+/// Scan pages. Blocks until the scan ends; releases the GIL meanwhile.
+///
+/// `on_page(number, page)` and `on_progress(event)`, when given, are called
+/// on the calling thread, with the GIL held, while the scan runs. An
+/// exception from either one (or Ctrl-C) cancels the scan and is raised from
+/// here. With `on_page`, pages are handed over and not kept.
+#[pyfunction]
+#[pyo3(signature = (
+    device,
+    *,
+    source = "auto",
+    dpi = 300,
+    color = "color",
+    duplex = false,
+    timeout = 900.0,
+    app_events = false,
+    on_page = None,
+    on_progress = None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn scan(
+    py: Python<'_>,
+    device: String,
+    source: &str,
+    dpi: u32,
+    color: &str,
+    duplex: bool,
+    timeout: f64,
+    app_events: bool,
+    on_page: Option<Py<PyAny>>,
+    on_progress: Option<Py<PyAny>>,
+) -> PyResult<ScanResult> {
+    let mut options = core::ScanOptions::new(device);
+    options.source = parse_source(source);
+    options.dpi = dpi;
+    options.color = match color {
+        "color" => core::ColorMode::Color,
+        "gray" | "grey" => core::ColorMode::Gray,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "color must be \"color\" or \"gray\", not {other:?}"
+            )));
+        }
+    };
+    options.duplex = duplex;
+    options.timeout = parse_timeout(timeout)?;
+    options.app_events = app_events;
+    for (name, callback) in [("on_page", &on_page), ("on_progress", &on_progress)] {
+        if let Some(callback) = callback
+            && !callback.bind(py).is_callable()
+        {
+            return Err(PyTypeError::new_err(format!("{name} must be callable")));
+        }
+    }
+
+    // The first exception a callback raised. Both callbacks run on this
+    // thread, one at a time; the Mutex is only there to satisfy the closures'
+    // Send bound.
+    let failure: Mutex<Option<PyErr>> = Mutex::new(None);
+    let fail = |error: PyErr| {
+        let mut slot = failure.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(error);
+        }
+        core::cancel();
+    };
+    let failed = || failure.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+
+    let progress = |event: core::Progress| {
+        if failed() {
+            return;
+        }
+        Python::attach(|py| {
+            // Lets Ctrl-C stop a scan whose caller has no callbacks.
+            let result = py.check_signals().and_then(|()| match &on_progress {
+                Some(callback) => callback.call1(py, (Progress::from(event),)).map(|_| ()),
+                None => Ok(()),
+            });
+            if let Err(e) = result {
+                fail(e);
+            }
+        });
+    };
+
+    let outcome = if on_page.is_some() {
+        py.detach(|| {
+            core::scan_with_pages(&options, progress, |number, image| {
+                if failed() {
+                    return;
+                }
+                Python::attach(|py| {
+                    let result = Py::new(py, Page { image }).and_then(|page| match &on_page {
+                        Some(callback) => callback.call1(py, (number, page)).map(|_| ()),
+                        None => Ok(()),
+                    });
+                    if let Err(e) = result {
+                        fail(e);
+                    }
+                });
+            })
+        })
+    } else {
+        py.detach(|| core::scan(&options, progress))
+    };
+
+    if let Some(error) = failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(error);
+    }
+    let delivered = outcome.delivered;
+    let pages = outcome
+        .pages
+        .into_iter()
+        .map(|image| Page { image })
+        .collect::<Vec<_>>();
+    match outcome.error {
+        Some(error) => Err(scan_error(py, error, pages, delivered)),
+        None => {
+            let pages = pages
+                .into_iter()
+                .map(|p| Py::new(py, p))
+                .collect::<PyResult<Vec<_>>>()?;
+            Ok(ScanResult { pages, delivered })
+        }
+    }
+}
+
+/// Ask a running scan to stop; the pages finished so far are kept. Does not
+/// block, and may be called from any thread.
+#[pyfunction]
+fn cancel() {
+    core::cancel();
+}
+
+/// Threads still stuck inside a scanner driver that a call gave up on. A
+/// program about to exit should not wait for them.
+#[pyfunction]
+fn stuck_driver_threads() -> usize {
+    core::stuck_driver_threads()
+}
+
+/// Save pages into `directory` as PNG or JPEG files, or one PDF. Existing
+/// files are never overwritten. Returns the paths written.
+#[pyfunction]
+#[pyo3(signature = (pages, directory, *, format = "png", prefix = None, dpi = 300))]
+fn save(
+    py: Python<'_>,
+    pages: Vec<Py<Page>>,
+    directory: PathBuf,
+    format: &str,
+    prefix: Option<String>,
+    dpi: u32,
+) -> PyResult<Vec<PathBuf>> {
+    let format: core::output::Format = format.parse().map_err(PyValueError::new_err)?;
+    let images: Vec<DynamicImage> = pages.iter().map(|p| p.get().image.clone()).collect();
+    let prefix = prefix.unwrap_or_else(core::output::default_prefix);
+    py.detach(|| core::output::save(&images, &directory, &prefix, format, dpi))
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::InvalidInput {
+                PyValueError::new_err(e.to_string())
+            } else {
+                e.into()
+            }
+        })
+}
+
+#[pymodule]
+fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<Source>()?;
+    m.add_class::<Device>()?;
+    m.add_class::<Page>()?;
+    m.add_class::<Progress>()?;
+    m.add_class::<ScanResult>()?;
+    m.add("PagescanError", py.get_type::<PagescanError>())?;
+    m.add("ScanError", py.get_type::<ScanError>())?;
+    m.add("SaneMissingError", py.get_type::<SaneMissingError>())?;
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add_function(wrap_pyfunction!(list_scanners, m)?)?;
+    m.add_function(wrap_pyfunction!(scan, m)?)?;
+    m.add_function(wrap_pyfunction!(cancel, m)?)?;
+    m.add_function(wrap_pyfunction!(stuck_driver_threads, m)?)?;
+    m.add_function(wrap_pyfunction!(save, m)?)?;
+    Ok(())
+}

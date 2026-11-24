@@ -416,3 +416,70 @@ operation waits at most 10 s for SANE held by a stuck scan.
 Before the repository goes public, also enable **private vulnerability
 reporting** (Settings > Code security), which SECURITY.md relies on, and
 consider branch protection on `main` requiring the CI checks.
+
+## Review 2026-11-24: Python and C bindings
+
+Reviewer: Nova (Claude). Scope: `crates/pagescan-py` and
+`crates/pagescan-ffi`, before the first review by Quin. The core crate is
+unchanged by the bindings and its earlier findings stand. Method: manual
+review of every `unsafe` block and every callback path, unit tests, a C
+program linked against the shared library (run normally and built with
+AddressSanitizer and UBSan against SANE's test scanner), and the Python tests
+against the same scanner.
+
+Checked, and what came of it:
+
+- **Memory safety at the C boundary.** Every pointer argument is checked for
+  NULL before use, and out pointers are set to NULL first, so a caller that
+  ignores a failure gets NULL, not garbage. Text must be NUL-terminated
+  UTF-8 and is validated (`InvalidArgument` otherwise). Values C chooses
+  (source kind, color mode) are `int32_t`, never Rust enums, because an
+  out-of-range value in a Rust enum is undefined behavior. Every `unsafe`
+  block carries a SAFETY comment and `unsafe_op_in_unsafe_fn` is denied.
+- **Fixed: `pagescan_buffer_free` trusted the caller's length.** It took
+  `(pointer, length)` and rebuilt a boxed slice from them, so a wrong length
+  was heap corruption. The length now lives in a 16-byte header in front of
+  the buffer and `pagescan_buffer_free` takes only the pointer.
+- **Fixed: freeing a borrowed page.** A page passed to a callback or held by
+  a result belongs to the library; a `pagescan_page_free` on it would free
+  memory the library frees again. Such pages carry a `borrowed` flag, and
+  freeing one is refused with a last-error message. Only
+  `pagescan_page_clone` makes a page the caller owns.
+- **Use after free of handles.** Handles are plain boxed values; the API
+  cannot detect a dangling one, so the rules are documented: frees are
+  explicit, free(NULL) is a no-op, borrowed strings and pages die with their
+  handle, and a handle must not be freed while another thread uses it.
+  `pagescan_scan` copies the options at the start, so freeing them from a
+  callback or after the call cannot dangle. A page handed to a callback lives
+  on the scan's stack for the duration of that callback only, which the header
+  says next to `pagescan_page_clone`.
+- **Callback lifetimes.** Callbacks run on the thread that called
+  `pagescan_scan`, with the caller's `user_data` unchanged, and nothing is
+  held across them (no lock of ours is taken while one runs). A callback may
+  call `pagescan_cancel` or return nonzero. Calling `pagescan_scan` from a
+  callback fails cleanly (one scan at a time). Unwinding out of a callback
+  (C++ exception, `longjmp`) is undefined and documented as forbidden.
+- **Panics across FFI.** All exported functions, including the trivial ones,
+  run inside `catch_unwind` and return a status or a safe default; the last
+  error message is thread-local and set with `try_with`, so a panic during
+  thread exit cannot panic again. Tested with an injected panic. The crate
+  must stay on `panic = "unwind"`.
+- **GIL deadlocks and Python object handling.** Blocking calls run inside
+  `Python::detach`; the callbacks run on the same thread and re-take the GIL
+  with `Python::attach`, so no lock ordering exists to invert. Nothing owned
+  by Python is created or dropped while the GIL is released: callbacks are
+  held as `Py` values that are only used and dropped inside `attach` or after
+  `detach` returns, and the slot holding a callback's exception is a plain
+  mutex that is never held across a Python call. The Python tests assert
+  that another thread runs while a scan does. An exception or Ctrl-C in a
+  callback cancels the scan and is raised after it returns.
+- **Resource limits.** Unchanged from the core (page, scan and DPI limits
+  apply before anything reaches a binding). `pagescan.save` copies the pages
+  it saves, so memory briefly doubles for a very long scan; stream with
+  `on_page` instead of keeping thousands of pages.
+- **Dependencies.** pyo3 and cbindgen added. cbindgen (MPL-2.0) is a build
+  tool that generates the header and is not linked into anything shipped;
+  `deny.toml` allows it by name. `cargo deny` and `cargo audit` are clean.
+
+Open: the macOS run loop, permission and event-dispatch behavior inside a GUI
+app, with Python or C, has not been run (needs a Mac, a scanner and an app).
