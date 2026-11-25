@@ -1,4 +1,5 @@
 from os import PathLike
+from pathlib import Path
 from typing import Callable, Literal, Optional, Sequence, Union
 
 __version__: str
@@ -10,13 +11,16 @@ class ScanError(PagescanError):
     """A scanner or driver error.
 
     ``pages`` and ``delivered`` hold what was scanned before the error (for
-    example, before a paper jam in a feeder).
+    example, before a paper jam in a feeder). A scan stopped on purpose ends
+    the same way, with ``code == "cancelled"``.
     """
 
     hresult: Optional[int]
     """The Windows HRESULT, when the error came from Windows or the driver."""
     code: Optional[str]
-    """A stable machine-readable kind such as ``"sane_missing"``, or None."""
+    """A stable machine-readable kind, or None. ``"sane_missing"``: SANE is not
+    installed. ``"cancelled"``: the scan was stopped by ``cancel()`` or by a
+    callback, which a GUI should not show as a failure."""
     pages: list[Page]
     """Pages completed before the error (empty when ``on_page`` was used)."""
     delivered: int
@@ -31,7 +35,7 @@ class SaneMissingError(ScanError):
 
 class Source:
     id: str
-    kind: Literal["flatbed", "feeder"]
+    kind: Literal["flatbed", "feeder", "unknown"]
     duplex: bool
 
 class Device:
@@ -67,7 +71,11 @@ class ScanResult:
     def page_count(self) -> int: ...
 
 def list_scanners() -> list[Device]:
-    """List scanners and their sources. Blocks; call from a worker thread.
+    """List scanners and their sources. Blocks; releases the GIL.
+
+    A GUI app should call it from a worker thread, on every platform. On
+    macOS the work is handed to the main thread, which must be running its
+    run loop; if it never is, the call fails after 20 seconds.
 
     Raises ScanError (SaneMissingError on Linux without SANE).
     """
@@ -84,13 +92,21 @@ def scan(
     on_page: Optional[Callable[[int, Page], object]] = None,
     on_progress: Optional[Callable[[Progress], object]] = None,
 ) -> ScanResult:
-    """Scan pages. Blocks until the scan ends; call from a worker thread.
+    """Scan pages. Blocks until the scan ends; releases the GIL.
+
+    Threads: on Windows and Linux, call it from a worker thread in a GUI app.
+    On macOS it must START on the main thread (from another thread it raises
+    ScanError); the GIL is released while it waits, so toolkit handlers that
+    run meanwhile (``app_events=True``) can take it. Only one scan runs at a
+    time: a second raises ScanError.
 
     ``source`` is "auto", "flatbed", "feeder" or a source ID from
     ``Device.sources``. ``timeout`` is an inactivity timeout in seconds.
-    The callbacks run on the calling thread; an exception from one cancels
-    the scan and is raised from here. Raises ScanError, with the pages
-    scanned so far on the exception.
+    The callbacks run on the calling thread; an exception from one (or
+    Ctrl-C) cancels the scan and is raised from here, with ``pages`` and
+    ``delivered`` set on it. Raises ScanError, with the pages scanned so far
+    on the exception. A scan stopped by ``cancel()`` raises ScanError with
+    ``code == "cancelled"``.
     """
 
 def cancel() -> None:
@@ -104,5 +120,5 @@ def save(
     format: Literal["png", "jpeg", "pdf"] = "png",
     prefix: Optional[str] = None,
     dpi: int = 300,
-) -> list[str]:
+) -> list[Path]:
     """Save pages; never overwrites. Returns the paths written."""

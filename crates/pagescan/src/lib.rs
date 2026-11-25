@@ -18,6 +18,12 @@
 //! for the caller, the call fails after 20 seconds instead of deadlocking.
 //! On other platforms they return an error, but the image, PDF and output
 //! helpers (`src/common`) work everywhere.
+//!
+//! Threads: never call [`scan`] or [`list_scanners`] from a UI thread. On
+//! Windows and Linux, use a worker thread. On macOS, [`scan`] must start on
+//! the main thread, as above. One scan runs at a time: a second [`scan`]
+//! while one runs returns an error at once (Windows and Linux; macOS also
+//! refuses a scan during a scanner search).
 use serde::{Deserialize, Serialize};
 use std::{fmt, time::Duration};
 
@@ -235,6 +241,10 @@ pub enum ErrorKind {
     /// `libsane1` or `sane-backends` package). The library is looked for once
     /// per process, so a program has to be restarted after SANE is installed.
     SaneMissing,
+    /// The scan ended because the caller stopped it ([`cancel`], or a
+    /// callback asking to stop). Pages finished before that are kept. A
+    /// program should not show this as a failure.
+    Cancelled,
 }
 
 impl ErrorKind {
@@ -244,6 +254,7 @@ impl ErrorKind {
         match self {
             Self::Other => None,
             Self::SaneMissing => Some("sane_missing"),
+            Self::Cancelled => Some("cancelled"),
         }
     }
 }
@@ -360,15 +371,15 @@ fn scan_into(
     }
     #[cfg(windows)]
     {
-        wia::scan(options, progress, on_page)
+        mark_cancelled(wia::scan(options, progress, on_page))
     }
     #[cfg(target_os = "macos")]
     {
-        ica::scan(options, progress, on_page)
+        mark_cancelled(ica::scan(options, progress, on_page))
     }
     #[cfg(target_os = "linux")]
     {
-        sane::scan(options, progress, on_page)
+        mark_cancelled(sane::scan(options, progress, on_page))
     }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
@@ -379,6 +390,19 @@ fn scan_into(
             error: Some(unsupported()),
         }
     }
+}
+
+/// Give a scan that the caller stopped the kind [`ErrorKind::Cancelled`].
+/// The backends all end such a scan with the same message.
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+fn mark_cancelled(mut outcome: ScanOutcome) -> ScanOutcome {
+    if let Some(error) = &mut outcome.error
+        && error.kind == ErrorKind::Other
+        && error.message == common::CANCELLED_MESSAGE
+    {
+        error.kind = ErrorKind::Cancelled;
+    }
+    outcome
 }
 
 /// Number of threads still blocked in a scanner driver after
@@ -402,7 +426,8 @@ pub fn stuck_driver_threads() -> usize {
     }
 }
 
-/// Ask a running [`scan`] to stop. Pages finished so far are kept.
+/// Ask a running [`scan`] to stop. Pages finished so far are kept, and the
+/// scan ends with an error of kind [`ErrorKind::Cancelled`].
 /// Safe to call from any thread. Each scan has a stop flag of its own, made
 /// when [`scan`] is called, so a cancel reaches the scan most recently started
 /// however early it comes, and a cancel sent between scans reaches neither. A driver that ignores it is given
@@ -437,6 +462,7 @@ mod tests {
     fn error_kind_codes_are_stable() {
         assert_eq!(ErrorKind::Other.code(), None);
         assert_eq!(ErrorKind::SaneMissing.code(), Some("sane_missing"));
+        assert_eq!(ErrorKind::Cancelled.code(), Some("cancelled"));
         assert_eq!(ScanError::new("x").kind, ErrorKind::Other);
         assert_eq!(
             ScanError::new("x").with_kind(ErrorKind::SaneMissing).kind,

@@ -3,8 +3,16 @@
 //! Every call that can block (listing scanners, scanning, encoding and saving
 //! pages) releases the GIL with [`Python::detach`] (called `allow_threads`
 //! before PyO3 0.26), so other Python threads keep running. The callbacks
-//! take the GIL again for as long as they run. The calls stay blocking:
-//! callers should make them from a worker thread, never from a UI thread.
+//! take the GIL again for as long as they run. The calls stay blocking, so
+//! a GUI app must not make them from its UI thread. Which thread to use
+//! depends on the platform:
+//!
+//! * Windows and Linux: make `scan` and `list_scanners` from a worker thread.
+//! * macOS: `scan` must START on the main thread (ImageCaptureCore delivers
+//!   its callbacks there; a call from another thread is refused). Releasing
+//!   the GIL is fine: toolkit event handlers re-take it. Only `list_scanners`
+//!   may run from a worker thread, and the main thread must then be running
+//!   its run loop.
 //!
 //! The compiled module is `pagescan._native`; `python/pagescan/__init__.py`
 //! re-exports it as `pagescan`.
@@ -42,6 +50,18 @@ create_exception!(
 /// Longest accepted timeout, in seconds (one day).
 const MAXIMUM_TIMEOUT_SECONDS: f64 = 86_400.0;
 
+/// Put what was scanned so far on an exception raised from a callback, as
+/// `ScanError` has it. An attribute the exception already has is left alone.
+fn attach_progress(py: Python<'_>, error: &PyErr, pages: Vec<Page>, delivered: usize) {
+    let value = error.value(py);
+    if !value.hasattr("pages").unwrap_or(true) {
+        let _ = value.setattr("pages", pages);
+    }
+    if !value.hasattr("delivered").unwrap_or(true) {
+        let _ = value.setattr("delivered", delivered);
+    }
+}
+
 fn scan_error(py: Python<'_>, error: core::ScanError, pages: Vec<Page>, delivered: usize) -> PyErr {
     let sane_missing = error.kind == core::ErrorKind::SaneMissing;
     let err = if sane_missing {
@@ -64,7 +84,8 @@ fn scan_error(py: Python<'_>, error: core::ScanError, pages: Vec<Page>, delivere
 struct Source {
     #[pyo3(get)]
     id: String,
-    /// `"flatbed"` or `"feeder"`.
+    /// `"flatbed"` or `"feeder"` (`"unknown"` for a kind this version does
+    /// not know).
     #[pyo3(get)]
     kind: &'static str,
     #[pyo3(get)]
@@ -111,8 +132,9 @@ impl Device {
 
 fn kind_name(kind: core::SourceKind) -> &'static str {
     match kind {
+        core::SourceKind::Flatbed => "flatbed",
         core::SourceKind::Feeder => "feeder",
-        _ => "flatbed",
+        _ => "unknown",
     }
 }
 
@@ -273,7 +295,10 @@ impl ScanResult {
     }
 }
 
-/// List scanners and their sources. Blocks; releases the GIL.
+/// List scanners and their sources. Blocks; releases the GIL. A GUI app
+/// should call it from a worker thread. That works on every platform: on
+/// macOS the work is handed to the main thread, which must be running its run
+/// loop.
 #[pyfunction]
 fn list_scanners(py: Python<'_>) -> PyResult<Vec<Device>> {
     match py.detach(core::list_scanners) {
@@ -302,6 +327,12 @@ fn parse_timeout(seconds: f64) -> PyResult<Duration> {
 }
 
 /// Scan pages. Blocks until the scan ends; releases the GIL meanwhile.
+///
+/// Threads: on Windows and Linux, a GUI app calls this from a worker thread.
+/// On macOS it must START on the main thread (a call from another thread is
+/// refused); the GIL is released while it waits, so toolkit handlers that run
+/// meanwhile (with `app_events=True`) can take it. Only one scan runs at a
+/// time: a second one is refused with a `ScanError`.
 ///
 /// `on_page(number, page)` and `on_progress(event)`, when given, are called
 /// on the calling thread, with the GIL held, while the scan runs. An
@@ -406,15 +437,16 @@ fn scan(
         py.detach(|| core::scan(&options, progress))
     };
 
-    if let Some(error) = failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
-        return Err(error);
-    }
     let delivered = outcome.delivered;
     let pages = outcome
         .pages
         .into_iter()
         .map(|image| Page { image })
         .collect::<Vec<_>>();
+    if let Some(error) = failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        attach_progress(py, &error, pages, delivered);
+        return Err(error);
+    }
     match outcome.error {
         Some(error) => Err(scan_error(py, error, pages, delivered)),
         None => {

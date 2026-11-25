@@ -10,7 +10,8 @@
 //!   from.
 //! * **Errors.** Fallible functions return a [`PagescanStatus`]. After one
 //!   returns anything but `PAGESCAN_STATUS_OK`, [`pagescan_last_error`] gives
-//!   a message for the calling thread. Out pointers are set to NULL first.
+//!   a message for the calling thread. A scan stopped on purpose returns
+//!   `PAGESCAN_STATUS_CANCELLED`, which is not a failure. Out pointers are set to NULL first.
 //! * **Panics never cross the boundary.** Every `extern "C"` function runs
 //!   inside `catch_unwind`; a panic becomes `PAGESCAN_STATUS_PANIC` (or a
 //!   NULL/zero return) and a last-error message. This needs the default
@@ -21,8 +22,12 @@
 //!   [`pagescan_scan`] or [`pagescan_list_scanners`]. They may call
 //!   [`pagescan_cancel`] or return nonzero to stop the scan.
 //! * **Threads.** Blocking calls ([`pagescan_list_scanners`],
-//!   [`pagescan_scan`]) block the calling thread: make them from a worker
-//!   thread, never from a UI thread. [`pagescan_cancel`] and
+//!   [`pagescan_scan`]) block the calling thread, so never make them from a
+//!   UI thread. On Windows and Linux, use a worker thread. On macOS,
+//!   [`pagescan_scan`] must start on the main thread (ImageCaptureCore
+//!   delivers its callbacks there), and only [`pagescan_list_scanners`] may
+//!   run on a worker thread. One scan runs at a time on every platform; a
+//!   second [`pagescan_scan`] fails at once. [`pagescan_cancel`] and
 //!   [`pagescan_last_error`] are safe from any thread (the error message is
 //!   per thread). A handle may be used from any thread, but not from two at
 //!   once unless both only read it; freeing, or changing options, needs
@@ -55,6 +60,10 @@ pub enum PagescanStatus {
     InvalidArgument = 3,
     /// A bug inside the library panicked; the call was abandoned.
     Panic = 4,
+    /// A scan was stopped on purpose, by [`pagescan_cancel`] or a callback
+    /// that returned nonzero. Not a failure: do not show it as an error. The
+    /// result holds the pages finished before the stop.
+    Cancelled = 5,
 }
 
 /// What a progress callback is reporting.
@@ -78,6 +87,9 @@ pub const PAGESCAN_SOURCE_FLATBED: i32 = 1;
 pub const PAGESCAN_SOURCE_FEEDER: i32 = 2;
 /// A source ID given as text (see [`pagescan_devices_source_id`]).
 pub const PAGESCAN_SOURCE_ID: i32 = 3;
+/// What [`pagescan_devices_source_kind`] reports for a source kind added in a
+/// later version. Not accepted by [`pagescan_options_set_source`].
+pub const PAGESCAN_SOURCE_UNKNOWN: i32 = 4;
 /// Color modes: [`pagescan_options_set_color`].
 pub const PAGESCAN_COLOR_COLOR: i32 = 0;
 pub const PAGESCAN_COLOR_GRAY: i32 = 1;
@@ -148,10 +160,10 @@ fn guard_status(body: impl FnOnce() -> PagescanStatus) -> PagescanStatus {
 }
 
 fn scan_failure(error: &core::ScanError) -> PagescanStatus {
-    let status = if error.kind == core::ErrorKind::SaneMissing {
-        PagescanStatus::SaneMissing
-    } else {
-        PagescanStatus::Error
+    let status = match error.kind {
+        core::ErrorKind::SaneMissing => PagescanStatus::SaneMissing,
+        core::ErrorKind::Cancelled => PagescanStatus::Cancelled,
+        _ => PagescanStatus::Error,
     };
     fail(status, &error.message)
 }
@@ -189,10 +201,36 @@ pub extern "C" fn pagescan_last_error() -> *const c_char {
     })
 }
 
-/// The library version as text, such as "0.1.0". Static; never NULL.
+/// The library version as text, such as "0.1.0". Static; never NULL. The
+/// header has the version it was made for in `PAGESCAN_VERSION_STRING`.
 #[unsafe(no_mangle)]
 pub extern "C" fn pagescan_version() -> *const c_char {
     concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
+}
+
+/// The library version as a number, `(major << 16) | (minor << 8) | patch`,
+/// the same encoding as the header's `PAGESCAN_VERSION_NUMBER`. A program can
+/// compare the two at start-up to catch a stale library: until 1.0, the
+/// major and minor numbers must match.
+#[unsafe(no_mangle)]
+pub extern "C" fn pagescan_version_number() -> u32 {
+    const fn number() -> u32 {
+        // `u32::from_str_radix` is not const everywhere we build; parse by hand.
+        const fn parse(text: &str) -> u32 {
+            let bytes = text.as_bytes();
+            let mut value = 0u32;
+            let mut i = 0;
+            while i < bytes.len() {
+                value = value * 10 + (bytes[i] - b'0') as u32;
+                i += 1;
+            }
+            value
+        }
+        (parse(env!("CARGO_PKG_VERSION_MAJOR")) << 16)
+            | (parse(env!("CARGO_PKG_VERSION_MINOR")) << 8)
+            | parse(env!("CARGO_PKG_VERSION_PATCH"))
+    }
+    number()
 }
 
 // ---------------------------------------------------------------------------
@@ -223,8 +261,11 @@ fn device(devices: *const PagescanDevices, index: usize) -> Option<&'static Devi
     unsafe { devices.as_ref() }?.devices.get(index)
 }
 
-/// Find scanners and their sources. Blocks, possibly for many seconds: call
-/// it from a worker thread. On `PAGESCAN_STATUS_OK`, `*out` is a handle to
+/// Find scanners and their sources. Blocks, possibly for many seconds, so
+/// never call it from a UI thread: use a worker thread. That works on every
+/// platform; on macOS the work is handed to the main thread, which must be
+/// running its run loop (if it never is, the call fails after 20 seconds).
+/// On `PAGESCAN_STATUS_OK`, `*out` is a handle to
 /// free with [`pagescan_devices_free`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pagescan_list_scanners(out: *mut *mut PagescanDevices) -> PagescanStatus {
@@ -250,8 +291,9 @@ pub unsafe extern "C" fn pagescan_list_scanners(out: *mut *mut PagescanDevices) 
                     .map(|s| SourceInfo {
                         id: c_string(&s.id),
                         kind: match s.kind {
+                            core::SourceKind::Flatbed => PAGESCAN_SOURCE_FLATBED,
                             core::SourceKind::Feeder => PAGESCAN_SOURCE_FEEDER,
-                            _ => PAGESCAN_SOURCE_FLATBED,
+                            _ => PAGESCAN_SOURCE_UNKNOWN,
                         },
                         duplex: s.duplex,
                     })
@@ -352,8 +394,9 @@ pub unsafe extern "C" fn pagescan_devices_source_id(
     })
 }
 
-/// A source's kind: `PAGESCAN_SOURCE_FLATBED` or `PAGESCAN_SOURCE_FEEDER`
-/// (-1 if out of range).
+/// A source's kind: `PAGESCAN_SOURCE_FLATBED`, `PAGESCAN_SOURCE_FEEDER`, or
+/// `PAGESCAN_SOURCE_UNKNOWN` for a kind this version does not know (-1 if out
+/// of range).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pagescan_devices_source_kind(
     devices: *const PagescanDevices,
@@ -697,6 +740,11 @@ fn encode(
     encoder: impl FnOnce(&DynamicImage) -> Result<Vec<u8>, String>,
 ) -> PagescanStatus {
     if buffer.is_null() || length.is_null() {
+        if !buffer.is_null() {
+            // SAFETY: non-NULL and writable, by contract. Cleared so a caller
+            // that ignores the status never frees or uses a stale pointer.
+            unsafe { *buffer = ptr::null_mut() };
+        }
         return fail(PagescanStatus::InvalidArgument, "buffer or length is NULL.");
     }
     // SAFETY: both writable, checked non-NULL above.
@@ -830,7 +878,13 @@ pub unsafe extern "C" fn pagescan_result_page(
     })
 }
 
-/// Scan pages. Blocks until the scan ends: call it from a worker thread.
+/// Scan pages. Blocks until the scan ends, so never call it from a UI thread.
+///
+/// Windows and Linux: call it from a worker thread. macOS: it must START on
+/// the main thread (a call from another thread is refused), with
+/// `pagescan_options_set_app_events(options, true)` in a GUI app so the app's
+/// own events keep being handled while the scan waits. One scan runs at a
+/// time: a second call fails at once with `PAGESCAN_STATUS_ERROR`.
 ///
 /// `on_progress` and `on_page` may be NULL. Both run on this thread, with
 /// `user_data`, while the scan runs. With `on_page`, pages are handed over
@@ -841,8 +895,7 @@ pub unsafe extern "C" fn pagescan_result_page(
 /// scan ran, `*out_result` is set even if the status is an error, and holds
 /// the pages finished before it (for example, before a feeder jam). Free it
 /// with [`pagescan_result_free`]. A cancelled scan ends with
-/// `PAGESCAN_STATUS_ERROR` and the message "The scan was cancelled."; the
-/// result holds the pages finished.
+/// `PAGESCAN_STATUS_CANCELLED`; the result holds the pages finished.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pagescan_scan(
     options: *const PagescanOptions,

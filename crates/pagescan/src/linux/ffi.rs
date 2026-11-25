@@ -262,7 +262,7 @@ pub unsafe fn word_list(list: *const SANE_Word, limit: usize) -> Vec<SANE_Word> 
 pub fn explain(status: SANE_Status) -> String {
     match status {
         STATUS_UNSUPPORTED => "The scanner does not support this operation.",
-        STATUS_CANCELLED => "The scan was cancelled.",
+        STATUS_CANCELLED => crate::common::CANCELLED_MESSAGE,
         STATUS_DEVICE_BUSY => "The scanner is busy. Wait a few seconds and try again.",
         STATUS_INVAL => "The scanner did not accept the scan settings.",
         STATUS_JAMMED => "The scanner reported a paper jam.",

@@ -83,7 +83,7 @@ impl Drop for ScanFlag {
     }
 }
 
-const CANCELLED_MESSAGE: &str = "The scan was cancelled.";
+use crate::common::CANCELLED_MESSAGE;
 
 /// Set while a scan or a scanner search is using ImageCaptureCore. The main
 /// run loop also services work posted from other threads, so without this a

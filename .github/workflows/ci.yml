@@ -120,8 +120,10 @@ jobs:
           echo airscan > "$conf/dll.conf"
           printf '[devices]\n"Fake eSCL" = http://127.0.0.1:18765/eSCL, eSCL\n[options]\ndiscovery = disable\n' > "$conf/airscan.conf"
           SANE_CONFIG_DIR="$conf" PAGESCAN_ESCL=1 python -m pytest -q crates/pagescan-py/tests/test_escl.py
+      # build.rs generates the header into OUT_DIR; this fails when it
+      # differs from the committed include/pagescan.h.
       - name: The committed C header is up to date
-        run: git diff --exit-code -- crates/pagescan-ffi/include
+        run: cargo test --locked -p pagescan-ffi --test header
 
   python:
     name: Python ${{ matrix.python }} (${{ matrix.os }})
@@ -154,6 +156,36 @@ jobs:
           pip install dist/*.whl
       - name: Test
         run: python -m pytest -q crates/pagescan-py/tests
+
+  # The wheels the release workflow ships, built the same way and imported,
+  # including the manylinux build and both slices of the macOS universal2 one.
+  wheels:
+    name: Release wheel imports (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux x86_64, os: ubuntu-24.04, target: x86_64 }
+          - { name: Windows x64, os: windows-latest, target: x64 }
+          - { name: macOS universal2, os: macos-latest, target: universal2-apple-darwin }
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
+        with:
+          working-directory: crates/pagescan-py
+          target: ${{ matrix.target }}
+          manylinux: auto
+          args: --release --locked --out dist
+      - name: Import the built wheel
+        shell: bash
+        run: tests/wheels/check_wheel.sh crates/pagescan-py/dist
 
   fmt:
     name: Rustfmt

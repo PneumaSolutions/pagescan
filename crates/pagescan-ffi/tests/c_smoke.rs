@@ -37,6 +37,16 @@ fn c_program_links_the_shared_library_and_passes() {
     let profile_dir = library.parent().expect("library folder");
 
     let out = std::env::temp_dir().join(format!("pagescan-c-smoke-{}", std::process::id()));
+    // The Linux library's SONAME is libpagescan.so.0, which is the name the
+    // program asks for when it runs, so it needs a file by that name (a
+    // release ships one).
+    let soname_dir = std::env::temp_dir().join(format!("pagescan-c-soname-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&soname_dir);
+    std::fs::create_dir_all(&soname_dir).expect("create the SONAME folder");
+    if cfg!(target_os = "linux") {
+        std::os::unix::fs::symlink(&library, soname_dir.join("libpagescan.so.0"))
+            .expect("link the SONAME");
+    }
     let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".into());
     let compiled = Command::new(compiler)
         .args([
@@ -53,6 +63,7 @@ fn c_program_links_the_shared_library_and_passes() {
         .arg(profile_dir)
         .arg("-lpagescan")
         .arg(format!("-Wl,-rpath,{}", profile_dir.display()))
+        .arg(format!("-Wl,-rpath,{}", soname_dir.display()))
         .arg("-o")
         .arg(&out)
         .status()
@@ -61,5 +72,6 @@ fn c_program_links_the_shared_library_and_passes() {
 
     let ran = Command::new(&out).status().expect("run the C program");
     let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_dir_all(&soname_dir);
     assert!(ran.success(), "the C program failed");
 }

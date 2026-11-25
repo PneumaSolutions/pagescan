@@ -57,6 +57,9 @@ static void test_without_a_scanner(void) {
     PagescanResult *result = NULL;
 
     CHECK(strlen(pagescan_version()) > 0);
+    /* The header and the library are the same version. */
+    CHECK(strcmp(pagescan_version(), PAGESCAN_VERSION_STRING) == 0);
+    CHECK(pagescan_version_number() == PAGESCAN_VERSION_NUMBER);
     /* NULL is refused, not dereferenced; freeing NULL is fine. */
     CHECK(pagescan_list_scanners(NULL) == PAGESCAN_STATUS_INVALID_ARGUMENT);
     CHECK(strstr(pagescan_last_error(), "NULL") != NULL);
@@ -120,8 +123,7 @@ static void test_with_the_sane_test_scanner(void) {
     /* Streamed pages, and a callback that cancels after three. */
     memset(&seen, 0, sizeof seen);
     seen.stop_after = 3;
-    CHECK(pagescan_scan(options, NULL, on_page, &seen, &result) == PAGESCAN_STATUS_ERROR);
-    CHECK(strstr(pagescan_last_error(), "cancelled") != NULL);
+    CHECK(pagescan_scan(options, NULL, on_page, &seen, &result) == PAGESCAN_STATUS_CANCELLED);
     CHECK(pagescan_result_delivered(result) >= 3 && pagescan_result_delivered(result) < 10);
     CHECK(pagescan_result_page_count(result) == 0);
     pagescan_result_free(result);

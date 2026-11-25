@@ -591,6 +591,16 @@ pub fn scan(
     mut progress: impl FnMut(Progress),
     on_page: Option<OnPage<'_>>,
 ) -> ScanOutcome {
+    let _slot = match crate::common::busy::ScanSlot::claim() {
+        Ok(slot) => slot,
+        Err(error) => {
+            return ScanOutcome {
+                pages: vec![],
+                delivered: 0,
+                error: Some(error),
+            };
+        }
+    };
     let flag = ScanFlag::begin();
     let activity = Activity::new(options.timeout);
     let mut pages = Pages::new(on_page).with_activity(activity.clone());
@@ -721,7 +731,7 @@ fn nudge_in_background(nudge: impl FnOnce() + Send + 'static) {
 
 fn stop_reason(flag: &AtomicBool, activity: &Activity) -> Option<ScanError> {
     if flag.load(Ordering::Acquire) {
-        Some(ScanError::new("The scan was cancelled."))
+        Some(ScanError::new(crate::common::CANCELLED_MESSAGE))
     } else if activity.expired(Instant::now()) {
         Some(ScanError::new("The scan timed out."))
     } else {

@@ -94,9 +94,11 @@ def test_exception_in_callback_cancels_and_propagates():
         seen.append(number)
         raise RuntimeError("stop")
 
-    with pytest.raises(RuntimeError, match="stop"):
+    with pytest.raises(RuntimeError, match="stop") as info:
         pagescan.scan("test:0", source="feeder", dpi=75, color="gray", on_page=on_page)
     assert len(seen) < 10
+    # What was scanned before the exception travels with it.
+    assert info.value.delivered >= 1 and info.value.pages == []
     # The library is usable again afterwards.
     assert pagescan.scan("test:0", source="flatbed", dpi=75).page_count == 1
 
@@ -113,7 +115,34 @@ def test_cancel_from_another_thread_keeps_finished_pages():
     # Cancelling ends the scan with a ScanError that carries what was done.
     with pytest.raises(pagescan.ScanError, match="cancelled") as info:
         pagescan.scan("test:0", source="feeder", dpi=75, color="gray", on_page=on_page)
+    assert info.value.code == "cancelled"
     assert 2 <= info.value.delivered < 10
+
+
+@needs_sane
+def test_a_second_concurrent_scan_is_refused_and_cancel_hits_the_first():
+    started = threading.Event()
+    outcome = []
+
+    def first():
+        def on_page(number, page):
+            started.set()
+            threading.Event().wait(0.2)
+
+        try:
+            pagescan.scan("test:0", source="feeder", dpi=75, color="gray", on_page=on_page)
+        except pagescan.ScanError as e:
+            outcome.append(e)
+
+    thread = threading.Thread(target=first)
+    thread.start()
+    assert started.wait(10)
+    with pytest.raises(pagescan.ScanError, match="already running") as refused:
+        pagescan.scan("test:0", source="flatbed", dpi=75)
+    assert refused.value.code is None
+    pagescan.cancel()
+    thread.join()
+    assert outcome and outcome[0].code == "cancelled"
 
 
 @needs_sane
