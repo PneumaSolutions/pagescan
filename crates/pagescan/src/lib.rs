@@ -311,7 +311,9 @@ pub enum ScanEvent {
     Progress(Progress),
     /// A finished page, by value: `number` is its 1-based position and
     /// `image` is already normalized to the requested color mode. Pages come
-    /// in order, after the matching [`Progress::PageDone`]. Nothing keeps them.
+    /// in order, and the matching [`Progress::PageDone`] comes right before
+    /// the page on macOS and Linux (on Windows it can arrive a little after
+    /// it, since decoding runs ahead of delivery). Nothing keeps them.
     Page { number: usize, image: DynamicImage },
     /// The scan ended. The last event of every scan, and delivered exactly
     /// once. [`ScanOutcome::error`] is `None` for a scan that completed, an
