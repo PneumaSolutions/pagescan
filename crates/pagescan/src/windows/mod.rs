@@ -619,6 +619,16 @@ fn remember(state: &mut CaptureState, e: Error) -> Error {
     e
 }
 
+/// What a transfer callback answers to end the transfer on purpose (a cancel,
+/// a timeout): S_FALSE, the documented way to tell WIA to stop the job. An
+/// error code (E_FAIL) is not: the driver treats it as a failure, and the
+/// eSCL driver then leaves its job open, so the scanner stays busy for
+/// every later scan.
+fn stop_transfer(state: &mut CaptureState, e: Error) -> Error {
+    remember(state, e);
+    Error::from(HRESULT(1))
+}
+
 impl IWiaTransferCallback_Impl for Callback_Impl {
     fn TransferCallback(&self, _: i32, parameters: *const WiaTransferParams) -> Result<()> {
         let page_done = guarded(&self.state, || self.transfer_callback(parameters))?;
@@ -641,7 +651,7 @@ impl Callback_Impl {
         let p = unsafe { &*parameters };
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = stopped(&state) {
-            return Err(remember(&mut state, e));
+            return Err(stop_transfer(&mut state, e));
         }
         state.activity.touch();
         // The driver's own error: reported through Download's result.
@@ -681,7 +691,12 @@ impl Callback_Impl {
             None
         };
         if let Some(e) = refusal {
-            return Err(remember(&mut state, e));
+            // Only a stop is ended with S_FALSE; the other refusals are errors.
+            return Err(if stopped(&state).is_some() {
+                stop_transfer(&mut state, e)
+            } else {
+                remember(&mut state, e)
+            });
         }
         state.activity.touch();
         // A driver may ask for streams ahead, then write to the first; handing back the one not yet written keeps
