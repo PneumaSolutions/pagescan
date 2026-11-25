@@ -13,6 +13,9 @@ pub mod decode;
     allow(dead_code)
 )]
 pub(crate) mod delivery;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod feedguard;
 pub(crate) mod handle;
 #[cfg(any(windows, target_os = "linux", test))]
 #[cfg_attr(not(windows), allow(dead_code))]

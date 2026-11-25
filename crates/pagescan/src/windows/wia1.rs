@@ -318,6 +318,7 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
         state: state.clone(),
     }
     .into();
+    let mut guard = crate::common::feedguard::FeedGuard::new();
     loop {
         // A cancel, timeout or abandon while waiting for room in the caller's queue must not start another sheet:
         // the driver can feed one before its first callback could refuse it.
@@ -385,6 +386,11 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
             }
         };
         drop(bytes);
+        // A driver that cannot say its feeder is empty scans the flatbed
+        // instead: blank pages, or the same page again. End the feed there.
+        if feeder && !guard.accept(&page) {
+            return Ok(());
+        }
         add_page(&mut *state.lock().map_err(|e| error(e.to_string()))?, page)?;
         if !feeder {
             return Ok(());
