@@ -21,6 +21,10 @@
 //!   (C++ exceptions, `longjmp`) out of the callback, and must not call
 //!   [`pagescan_scan`] or [`pagescan_list_scanners`]. They may call
 //!   [`pagescan_cancel`] or return nonzero to stop the scan.
+//! * **Event-driven scans.** [`pagescan_start_scan`] does not block and
+//!   reports events to a callback, on a thread of the library's (Windows,
+//!   Linux) or on the main thread from its run loop (macOS). The handle
+//!   cancels that scan only. See [`PagescanEventCallback`] for the rules.
 //! * **Threads.** Blocking calls ([`pagescan_list_scanners`],
 //!   [`pagescan_scan`]) block the calling thread, so never make them from a
 //!   UI thread. On Windows and Linux, use a worker thread. On macOS,
@@ -894,6 +898,7 @@ pub unsafe extern "C" fn pagescan_result_page(
 }
 
 /// Scan pages. Blocks until the scan ends, so never call it from a UI thread.
+/// A GUI app should use [`pagescan_start_scan`] instead, which does not block.
 ///
 /// Windows and Linux: call it from a worker thread. macOS: it must START on
 /// the main thread (a call from another thread is refused), with

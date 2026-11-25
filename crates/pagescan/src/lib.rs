@@ -19,9 +19,12 @@
 //! On other platforms they return an error, but the image, PDF and output
 //! helpers (`src/common`) work everywhere.
 //!
-//! Threads: never call [`scan`] or [`list_scanners`] from a UI thread. On
-//! Windows and Linux, use a worker thread. On macOS, [`scan`] must start on
-//! the main thread, as above. One scan runs at a time: a second [`scan`]
+//! Threads: [`start_scan`] never blocks and is the way to scan from a GUI app
+//! on every platform: it reports events to a callback, from a thread of the
+//! library's (Windows, Linux) or from the main run loop (macOS). Never call
+//! the blocking [`scan`] or [`list_scanners`] from a UI thread. On Windows and
+//! Linux, use a worker thread for them. On macOS, [`scan`] must start on the
+//! main thread, as above. One scan runs at a time: a second [`scan`]
 //! while one runs returns an error at once (Windows and Linux; macOS also
 //! refuses a scan during a scanner search).
 use serde::{Deserialize, Serialize};
@@ -169,7 +172,8 @@ pub struct ScanOptions {
     /// later. Connecting to the scanner has limits of its own on macOS (30
     /// seconds to open it, 20 to switch source), whatever this is set to.
     pub timeout: Duration,
-    /// macOS only, for GUI apps that scan from their main thread: while the
+    /// macOS only, and only for the blocking [`scan`] and
+    /// [`scan_with_pages`] (which run the main run loop themselves): while the
     /// scan waits for the scanner, also dispatch the app's pending AppKit
     /// events, so its windows respond and a Stop button can call [`cancel`].
     /// The app's event handlers then run during the scan, so it must keep

@@ -38,6 +38,20 @@ First public release.
   the committed header is current. The release workflow builds the wheels,
   an sdist and the C libraries and drafts a GitHub release.
 
+### Event-driven scans
+
+- New `start_scan(options, on_event) -> ScanHandle`, with `ScanEvent::Progress`,
+  `Page` and one `Done` (carrying the outcome), and `ScanHandle::cancel`,
+  `is_done`, `wait` and `wait_timeout`. Cancel is per scan, through the
+  handle. The blocking `scan` and `scan_with_pages` are unchanged in
+  behavior. On macOS the scan is a state machine driven by the app's own run
+  loop (no nested run loop), callable from any thread.
+- Python: `start_scan(device, on_event, ...)`, `ScanHandle` (`cancel`, `done`,
+  `wait`) and `ScanEvent`. C: `pagescan_start_scan`, `pagescan_scan_cancel`,
+  `pagescan_scan_wait`, `pagescan_scan_is_done`, `pagescan_scan_free` and the
+  `pagescan_event_*` accessors.
+- CI runs the C smoke test under AddressSanitizer and UBSan.
+
 ### Review of PR #8 (Quin Gillespie)
 
 - Threading docs are now platform-accurate in the Python docstrings and

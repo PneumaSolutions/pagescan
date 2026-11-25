@@ -4,15 +4,21 @@
 //! but nobody has run it against a real scanner.
 //!
 //! ImageCaptureCore is asynchronous and delivers delegate callbacks on the
-//! main thread, with no way to ask for another thread or queue, so every
-//! public function here must run on the main thread. It pumps the main run
-//! loop until the callback it is waiting for arrives, or until a timeout.
-//! Running the run loop does not dispatch an application's window events,
-//! so a GUI app scanning from its main thread would not respond (its Stop
-//! button could not be pressed) until the scan ended. With
-//! [`crate::ScanOptions::app_events`], pending AppKit events are dispatched
-//! too while waiting, so the app stays responsive and can call
-//! [`crate::cancel`].
+//! main thread, with no way to ask for another thread or queue.
+//!
+//! [`crate::start_scan`] is driven by exactly that: the scan is a state
+//! machine (browse, open the session, select the unit, scan, close), advanced
+//! by the delegate's answers and a 50 ms poll on the main dispatch queue, both
+//! served by the app's own run loop. It never runs a run loop itself, so an
+//! app's windows and Stop button work with no help (no `app_events`, modal
+//! window or autorelease special cases), and it may be called from any thread.
+//!
+//! The blocking [`crate::scan`] is `start_scan` plus a wait, and must be
+//! called from the main thread, where the wait runs the main run loop. That
+//! does not dispatch an application's window events, so with
+//! [`crate::ScanOptions::app_events`] pending AppKit events are dispatched too
+//! while waiting. Listing scanners still pumps the run loop in the same way,
+//! and so keeps those special cases.
 //!
 //! Flow: browse for scanners (USB, shared, Bonjour/eSCL network), open a
 //! session, select the functional unit (flatbed or feeder), configure it,
