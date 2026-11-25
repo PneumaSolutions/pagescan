@@ -941,22 +941,65 @@ pub(crate) fn feeder_empty(root: &IWiaPropertyStorage) -> bool {
         .is_ok_and(|status| (status as u32) & FEED_READY == 0)
 }
 
+/// How many times to look again for a device WIA 2.0 does not list (0.7 s apart).
+const OPEN_TRIES: usize = 14;
+
+/// Another WIA 2.0 device with the same Plug and Play container as `id`: the
+/// WSD twin of an eSCL scanner, or the other way round.
+fn wia2_sibling(id: &str) -> Option<String> {
+    let imaging = pnp::imaging_devices();
+    let mine = pnp::facts(&imaging, id).container?;
+    wia2_device_ids()
+        .ok()?
+        .into_iter()
+        .map(|(other, _)| other)
+        .find(|other| {
+            !other.eq_ignore_ascii_case(id)
+                && pnp::facts(&imaging, other)
+                    .container
+                    .is_some_and(|c| c.eq_ignore_ascii_case(&mine))
+        })
+}
+
 /// On the scan thread, in its own COM apartment: the whole transfer.
 fn run(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> Result<()> {
     let _apartment = Apartment::enter()?;
     let device = BSTR::from(options.device.as_str());
     // Use WIA 2.0 when it can open the device and finds a source;
     // otherwise fall back to WIA 1.0 (for example, eSCL network scanners).
-    // "No device available" is also what a scanner that is busy, or just
-    // finished a job, answers for a moment: look again before giving up on
-    // WIA 2.0, whose feeder handling is the better one.
+    // WIA 2.0 lists the eSCL device (SWD\Escl\...) and its WSD twin only some
+    // of the time (the scanner appears and vanishes for minutes), and answers
+    // "no device available" (0x80210015) while its entry is missing. WIA 2.0
+    // handles a whole feeder job in one transfer, which WIA 1.0 cannot, so
+    // look again for a while, and try the twin (the same Plug and Play
+    // container) too, before falling back. An ID that Windows does not know
+    // at all is not retried.
+    let known = pnp::facts(&pnp::imaging_devices(), &options.device)
+        .container
+        .is_some();
+    let tries = if known { OPEN_TRIES } else { 0 };
     let mut opened = 0;
+    let mut device = device;
     let wia2 = loop {
         let result = unsafe { manager()?.CreateDevice(0, &device) }
             .and_then(|root| Ok((source_items(&root)?, root)));
         match &result {
-            Err(e) if e.code().0 as u32 == 0x80210015 && opened < 3 => {
+            Err(e)
+                if e.code().0 as u32 == 0x80210015
+                    && opened < tries
+                    && stopped(&state.lock().unwrap_or_else(|e| e.into_inner())).is_none() =>
+            {
                 opened += 1;
+                device = match wia2_sibling(&options.device) {
+                    Some(other) => {
+                        debug(&format!(
+                            "WIA 2.0 does not list {}; trying {other}",
+                            options.device
+                        ));
+                        BSTR::from(other.as_str())
+                    }
+                    None => BSTR::from(options.device.as_str()),
+                };
                 std::thread::sleep(Duration::from_millis(700));
             }
             _ => break result,
@@ -981,12 +1024,6 @@ fn run(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> Result<()> {
     loop {
         let result = (|| {
             let (source, item) = pick(&sources, options)?;
-            if source.kind == SourceKind::Feeder
-                && let Ok(storage) = _root.cast::<IWiaPropertyStorage>()
-                && feeder_empty(&storage)
-            {
-                return Err(error("The document feeder is empty."));
-            }
             configure(options, source, item)?;
             let callback: IWiaTransferCallback = Callback {
                 state: state.clone(),
