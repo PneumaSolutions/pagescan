@@ -947,8 +947,21 @@ fn run(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> Result<()> {
     let device = BSTR::from(options.device.as_str());
     // Use WIA 2.0 when it can open the device and finds a source;
     // otherwise fall back to WIA 1.0 (for example, eSCL network scanners).
-    let wia2 = unsafe { manager()?.CreateDevice(0, &device) }
-        .and_then(|root| Ok((source_items(&root)?, root)));
+    // "No device available" is also what a scanner that is busy, or just
+    // finished a job, answers for a moment: look again before giving up on
+    // WIA 2.0, whose feeder handling is the better one.
+    let mut opened = 0;
+    let wia2 = loop {
+        let result = unsafe { manager()?.CreateDevice(0, &device) }
+            .and_then(|root| Ok((source_items(&root)?, root)));
+        match &result {
+            Err(e) if e.code().0 as u32 == 0x80210015 && opened < 3 => {
+                opened += 1;
+                std::thread::sleep(Duration::from_millis(700));
+            }
+            _ => break result,
+        }
+    };
     let wia2 = match wia2 {
         Ok((sources, root)) if !sources.is_empty() => Some((sources, root)),
         Ok(_) => {

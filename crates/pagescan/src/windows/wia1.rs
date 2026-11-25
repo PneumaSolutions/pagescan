@@ -226,6 +226,23 @@ fn transfer_page(transfer: &IWiaDataTransfer, callback: &IWiaDataCallback) -> Re
     bytes
 }
 
+/// The feeder's "document handling select" value. Most drivers take FEEDER
+/// plus DUPLEX for two sides; the HP eSCL driver lists DUPLEX alone and
+/// rejects the sum with E_INVALIDARG, so the driver's own list decides.
+fn feeder_select(root: &IWiaPropertyStorage, duplex: bool) -> u32 {
+    let wanted: &[u32] = if duplex {
+        &[FEEDER | DUPLEX, DUPLEX]
+    } else {
+        &[FEEDER]
+    };
+    if let Ok(Some((false, values))) = super::allowed(root, WIA_DPS_DOCUMENT_HANDLING_SELECT)
+        && let Some(found) = wanted.iter().find(|w| values.contains(&(**w as i32)))
+    {
+        return *found;
+    }
+    wanted[0]
+}
+
 pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> Result<()> {
     super::debug("scanning through WIA 1.0");
     let root = open(&options.device)?;
@@ -262,7 +279,7 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
     let feeder = chosen.source.kind == SourceKind::Feeder;
     let storage: IWiaPropertyStorage = chosen.item.cast()?;
     let select = if feeder {
-        FEEDER | if options.duplex { DUPLEX } else { 0 }
+        feeder_select(&root_storage, options.duplex)
     } else {
         FLATBED
     };
@@ -316,7 +333,14 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
         // Checked before every sheet: a driver (eSCL's) that is asked to feed
         // from an empty feeder scans the flatbed instead of saying so, and
         // would never stop.
-        if feeder && super::feeder_empty(&root_storage) {
+        // After a sheet, a driver that has run out of paper may put its source
+        // selection back to the flatbed, which is then what the next transfer
+        // would scan.
+        let fell_back = feeder
+            && state.lock().map_err(|e| error(e.to_string()))?.total() > 0
+            && number(&root_storage, WIA_DPS_DOCUMENT_HANDLING_SELECT)
+                .is_ok_and(|now| (now as u32) & (FEEDER | DUPLEX) == 0);
+        if fell_back || (feeder && super::feeder_empty(&root_storage)) {
             if state.lock().map_err(|e| error(e.to_string()))?.total() > 0 {
                 return Ok(());
             }
