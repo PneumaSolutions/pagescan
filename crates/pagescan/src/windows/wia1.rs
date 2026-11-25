@@ -232,6 +232,15 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
     let root_storage: IWiaPropertyStorage = root.cast()?;
     let sources = sources_of(&root)?;
     let chosen = match &options.source {
+        SourceChoice::Auto if options.duplex => sources
+            .iter()
+            .find(|s| s.source.kind == SourceKind::Feeder && s.source.duplex)
+            .or_else(|| {
+                sources
+                    .iter()
+                    .find(|s| s.source.kind == SourceKind::Flatbed)
+            })
+            .or_else(|| sources.first()),
         SourceChoice::Auto => sources
             .iter()
             .find(|s| s.source.kind == SourceKind::Flatbed)
@@ -282,10 +291,9 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
             "sides",
         )?;
     }
-    if feeder {
-        // 0 = every page in the feeder; one transfer per page below.
-        let _ = write_number(&root_storage, WIA_DPS_PAGES, 0);
-    }
+    // The page count is left alone: one transfer is made per page below, and
+    // the eSCL class driver rejects "0 = every page" with E_INVALIDARG on the
+    // first transfer.
     write_number(&storage, WIA_IPA_TYMED, TYMED_FILE.0)?;
     configure_image(&storage, options)?;
     let transfer: IWiaDataTransfer = chosen.item.cast()?;
@@ -304,6 +312,15 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
                 "The scan reached {} pages.",
                 crate::MAXIMUM_PAGES
             )));
+        }
+        // Checked before every sheet: a driver (eSCL's) that is asked to feed
+        // from an empty feeder scans the flatbed instead of saying so, and
+        // would never stop.
+        if feeder && super::feeder_empty(&root_storage) {
+            if state.lock().map_err(|e| error(e.to_string()))?.total() > 0 {
+                return Ok(());
+            }
+            return Err(error("The document feeder is empty."));
         }
         let mut attempt = 0;
         let result = loop {

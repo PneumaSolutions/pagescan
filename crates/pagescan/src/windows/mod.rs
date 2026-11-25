@@ -697,9 +697,16 @@ impl Callback_Impl {
 
 fn pick<'a>(
     sources: &'a [(Source, IWiaItem2)],
-    choice: &SourceChoice,
+    options: &ScanOptions,
 ) -> Result<&'a (Source, IWiaItem2)> {
+    let choice = &options.source;
     let found = match choice {
+        // Two-sided scanning only exists on the feeder, so it is chosen then.
+        SourceChoice::Auto if options.duplex => sources
+            .iter()
+            .find(|(s, _)| s.kind == SourceKind::Feeder && s.duplex)
+            .or_else(|| sources.iter().find(|(s, _)| s.kind == SourceKind::Flatbed))
+            .or_else(|| sources.first()),
         SourceChoice::Auto => sources
             .iter()
             .find(|(s, _)| s.kind == SourceKind::Flatbed)
@@ -926,6 +933,14 @@ impl Drop for StopOnUnwind<'_> {
     }
 }
 
+/// Whether the scanner says its document feeder has no paper ready.
+/// `false` when the scanner does not say, so a driver without the property
+/// is never refused.
+pub(crate) fn feeder_empty(root: &IWiaPropertyStorage) -> bool {
+    number(root, WIA_DPS_DOCUMENT_HANDLING_STATUS)
+        .is_ok_and(|status| (status as u32) & FEED_READY == 0)
+}
+
 /// On the scan thread, in its own COM apartment: the whole transfer.
 fn run(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> Result<()> {
     let _apartment = Apartment::enter()?;
@@ -952,7 +967,13 @@ fn run(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> Result<()> {
     let mut attempt = 0;
     loop {
         let result = (|| {
-            let (source, item) = pick(&sources, &options.source)?;
+            let (source, item) = pick(&sources, options)?;
+            if source.kind == SourceKind::Feeder
+                && let Ok(storage) = _root.cast::<IWiaPropertyStorage>()
+                && feeder_empty(&storage)
+            {
+                return Err(error("The document feeder is empty."));
+            }
             configure(options, source, item)?;
             let callback: IWiaTransferCallback = Callback {
                 state: state.clone(),
