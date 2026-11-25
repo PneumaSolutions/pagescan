@@ -803,6 +803,15 @@ pub fn scan(
 ) -> ScanOutcome {
     let activity = Activity::new(options.timeout);
     let mut delivery = Pages::new(on_page).with_activity(activity.clone());
+    // Before anything is started: a feeder scan the printer says cannot work.
+    if wants_feeder(options)
+        && let Err(error) = check_feeder(&options.device)
+    {
+        return ScanOutcome {
+            error: Some(error),
+            ..ScanOutcome::default()
+        };
+    }
     adopt_scan(&stop);
     let (sender, receiver) = mpsc::channel();
     let state = Arc::new(Mutex::new(CaptureState {
@@ -954,6 +963,41 @@ impl Drop for StopOnUnwind<'_> {
 pub(crate) fn feeder_empty(root: &IWiaPropertyStorage) -> bool {
     number(root, WIA_DPS_DOCUMENT_HANDLING_STATUS)
         .is_ok_and(|status| (status as u32) & FEED_READY == 0)
+}
+
+/// Whether the options ask for the document feeder (as far as is known
+/// before the scanner's sources are read).
+fn wants_feeder(options: &ScanOptions) -> bool {
+    match &options.source {
+        SourceChoice::Feeder => true,
+        SourceChoice::Auto => options.duplex,
+        SourceChoice::Id(id) => id.eq_ignore_ascii_case("feeder"),
+        _ => false,
+    }
+}
+
+/// Refuse a feeder scan the printer says cannot work (an empty feeder, a
+/// jam), when it can be asked: the eSCL class driver does not notice an empty
+/// feeder, scans the flatbed instead and reports success. Anything unknown,
+/// such as a scanner without an eSCL status page, passes.
+fn check_feeder(device: &str) -> std::result::Result<(), ScanError> {
+    let imaging = pnp::imaging_devices();
+    let mine = pnp::facts(&imaging, device);
+    // The eSCL record belongs to the scanner's eSCL node; the same
+    // physical device under its other ID shares the container.
+    let root = mine.escl_root.or_else(|| {
+        let container = mine.container?;
+        imaging.iter().find_map(|d| {
+            let facts = pnp::facts(std::slice::from_ref(d), &d.instance_id());
+            (facts.container.as_deref() == Some(container.as_str()))
+                .then_some(facts.escl_root)
+                .flatten()
+        })
+    });
+    match root.and_then(|r| crate::common::escl::status_host_from_root(&r)) {
+        Some(url) => crate::common::escl::check_feeder(&url),
+        None => Ok(()),
+    }
 }
 
 /// How many times to look again for a device WIA 2.0 does not list (0.7 s apart).

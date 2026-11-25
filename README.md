@@ -119,7 +119,7 @@ The whole API is in [the type stubs](crates/pagescan-py/python/pagescan/__init__
 
 **Errors** are Python exceptions. `ScanError` (a `PagescanError`) is a
 scanner or driver error, and its message is written to be read aloud. It
-also has `hresult` (Windows), `code` (`"sane_missing"`, `"cancelled"` or `None`), and
+also has `hresult` (Windows), `code` (`"sane_missing"`, `"cancelled"`, `"feeder_empty"`, `"feeder_jam"` or `None`), and
 `pages` and `delivered`: what was scanned before the error, so a feeder jam
 on page 5 still gives you pages 1 to 4. `SaneMissingError` is a `ScanError`.
 A cancelled scan also ends with a `ScanError` whose `code` is `"cancelled"`
@@ -562,6 +562,18 @@ pages to the calling thread one at a time. `cancel()` may be called from
 any thread: it sets a flag that the scan thread checks between reads (it
 then calls `sane_cancel` itself); `sane_cancel` is called from another
 thread only if the scan has not stopped 5 seconds later.
+
+**Empty document feeder (Windows, network scanners).** The Windows eSCL
+driver does not notice an empty feeder: it scans the flatbed and reports
+success. So before a feeder scan on Windows, pagescan asks the printer itself,
+with one plain HTTP GET to its eSCL `ScannerStatus` page (a printer on the
+local network only: a private, link-local or loopback IP address, found from
+the eSCL driver's own record), and refuses an empty feeder (`FeederEmpty`,
+`code="feeder_empty"`, `PAGESCAN_STATUS_FEEDER_EMPTY`) or a jam
+(`FeederJam`, `"feeder_jam"`, `PAGESCAN_STATUS_FEEDER_JAM`). This is best
+effort: a scanner without that page, one that does not answer, or any other
+platform behaves as before, so an empty feeder there can still scan the
+flatbed or end in the driver's own error. Do not rely on it for USB scanners.
 
 **macOS: source IDs.** On macOS, source IDs are always `flatbed` and
 `feeder`.

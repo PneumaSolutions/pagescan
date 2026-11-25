@@ -19,7 +19,9 @@ class ScanError(PagescanError):
     """The Windows HRESULT, when the error came from Windows or the driver."""
     code: Optional[str]
     """A stable machine-readable kind, or None. ``"sane_missing"``: SANE is not
-    installed. ``"cancelled"``: the scan was stopped by ``cancel()`` or by a
+    installed. ``"feeder_empty"`` / ``"feeder_jam"``: a feeder scan was refused
+    because the scanner (a network scanner on Windows, best effort) reports its
+    feeder empty or jammed. ``"cancelled"``: the scan was stopped by ``cancel()`` or by a
     callback, which a GUI should not show as a failure."""
     pages: list[Page]
     """Pages completed before the error (empty when ``on_page`` was used)."""

@@ -51,6 +51,15 @@ First public release.
   `pagescan_scan_wait`, `pagescan_scan_is_done`, `pagescan_scan_free` and the
   `pagescan_event_*` accessors.
 - CI runs the C smoke test under AddressSanitizer and UBSan.
+- Windows: a feeder scan on a network scanner whose eSCL status page says the
+  feeder is empty or jammed is refused (`ErrorKind::FeederEmpty` and
+  `FeederJam`, `code="feeder_empty"` and `"feeder_jam"`,
+  `PAGESCAN_STATUS_FEEDER_EMPTY` and `_FEEDER_JAM`); best effort, no effect
+  where the scanner has no such page.
+- Windows: the whole feeder job goes through WIA 2.0 (retrying while Windows
+  does not list the scanner, and trying its WSD twin); a cancel or timeout ends
+  the transfer with S_FALSE, which no longer leaves the printer jammed and
+  busy; the WIA 1.0 feeder loop ends at a repeated or second blank page.
 
 ### Review of PR #8 (Quin Gillespie)
 

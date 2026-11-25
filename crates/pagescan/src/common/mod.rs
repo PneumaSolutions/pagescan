@@ -13,6 +13,8 @@ pub mod decode;
     allow(dead_code)
 )]
 pub(crate) mod delivery;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod escl;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod feedguard;

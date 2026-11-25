@@ -68,6 +68,12 @@ pub enum PagescanStatus {
     /// that returned nonzero. Not a failure: do not show it as an error. The
     /// result holds the pages finished before the stop.
     Cancelled = 5,
+    /// A feeder scan was refused because the scanner reports its feeder empty
+    /// (only some network scanners can say so, on Windows). Load paper and try
+    /// again.
+    FeederEmpty = 6,
+    /// A feeder scan was refused because the scanner reports a paper jam.
+    FeederJam = 7,
 }
 
 /// What a progress callback is reporting.
@@ -167,6 +173,8 @@ fn status_of(error: &core::ScanError) -> PagescanStatus {
     match error.kind {
         core::ErrorKind::SaneMissing => PagescanStatus::SaneMissing,
         core::ErrorKind::Cancelled => PagescanStatus::Cancelled,
+        core::ErrorKind::FeederEmpty => PagescanStatus::FeederEmpty,
+        core::ErrorKind::FeederJam => PagescanStatus::FeederJam,
         _ => PagescanStatus::Error,
     }
 }

@@ -79,6 +79,12 @@ typedef enum PagescanStatus {
   // that returned nonzero. Not a failure: do not show it as an error. The
   // result holds the pages finished before the stop.
   PAGESCAN_STATUS_CANCELLED = 5,
+  // A feeder scan was refused because the scanner reports its feeder empty
+  // (only some network scanners can say so, on Windows). Load paper and try
+  // again.
+  PAGESCAN_STATUS_FEEDER_EMPTY = 6,
+  // A feeder scan was refused because the scanner reports a paper jam.
+  PAGESCAN_STATUS_FEEDER_JAM = 7,
 } PagescanStatus;
 
 // What a progress callback is reporting.

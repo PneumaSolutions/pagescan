@@ -250,6 +250,14 @@ pub enum ErrorKind {
     /// callback asking to stop). Pages finished before that are kept. A
     /// program should not show this as a failure.
     Cancelled,
+    /// A scan from the document feeder was refused because the scanner
+    /// reports its feeder empty. Only some network scanners can say so (see
+    /// the README), and only on Windows, so a scan that finds nothing in the
+    /// feeder may still end differently elsewhere.
+    FeederEmpty,
+    /// A scan from the document feeder was refused because the scanner
+    /// reports a paper jam in it.
+    FeederJam,
 }
 
 impl ErrorKind {
@@ -260,6 +268,8 @@ impl ErrorKind {
             Self::Other => None,
             Self::SaneMissing => Some("sane_missing"),
             Self::Cancelled => Some("cancelled"),
+            Self::FeederEmpty => Some("feeder_empty"),
+            Self::FeederJam => Some("feeder_jam"),
         }
     }
 }
@@ -626,6 +636,8 @@ mod tests {
         assert_eq!(ErrorKind::Other.code(), None);
         assert_eq!(ErrorKind::SaneMissing.code(), Some("sane_missing"));
         assert_eq!(ErrorKind::Cancelled.code(), Some("cancelled"));
+        assert_eq!(ErrorKind::FeederEmpty.code(), Some("feeder_empty"));
+        assert_eq!(ErrorKind::FeederJam.code(), Some("feeder_jam"));
         assert_eq!(ScanError::new("x").kind, ErrorKind::Other);
         assert_eq!(
             ScanError::new("x").with_kind(ErrorKind::SaneMissing).kind,
