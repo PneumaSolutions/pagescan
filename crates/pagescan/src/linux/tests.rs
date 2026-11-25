@@ -369,13 +369,23 @@ fn a_panicking_callback_ends_the_scan_and_still_finishes_the_handle() {
         return;
     }
     let _serial = serial();
-    let handle = crate::start_scan(&options(SourceChoice::Feeder), |_, event| {
-        if matches!(event, crate::ScanEvent::Page { .. }) {
-            panic!("a callback bug");
-        }
-    })
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let handle = crate::start_scan(
+        &options(SourceChoice::Feeder),
+        move |_, event| match event {
+            crate::ScanEvent::Page { .. } => panic!("a callback bug"),
+            crate::ScanEvent::Done(outcome) => {
+                let _ = sender.send(outcome);
+            }
+            _ => {}
+        },
+    )
     .unwrap();
     handle.wait();
+    // Done still arrives, and counts the page the callback panicked on.
+    let outcome = receiver.try_recv().expect("Done");
+    assert_eq!(outcome.delivered, 1);
+    assert!(outcome.error.is_some());
     // The slot was released: another scan can start.
     let (_, _, done) = run_events(&options(SourceChoice::Flatbed), |_, _| {});
     assert!(done.error.is_none(), "{:?}", done.error);

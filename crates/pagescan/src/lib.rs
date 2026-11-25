@@ -352,6 +352,10 @@ pub enum ScanEvent {
 /// [`ScanHandle::cancel`], or [`start_scan`] for the next scan once it has
 /// seen `Done`. A panic in the callback ends the scan.
 ///
+/// If the main run loop never runs the scan (it is not running, or is blocked),
+/// the scan ends after 20 seconds with an error in `Done`, delivered from a
+/// library thread, and the handle is done.
+///
 /// Only one scan runs at a time. Starting another while one runs returns an
 /// error at once (the same on every platform), and cancelling through a
 /// handle only ever reaches that handle's scan. Errors that come up later,
@@ -413,8 +417,11 @@ fn start_platform(
             // Marks the handle done however this thread ends.
             let _finisher = finisher;
             let sink_cell = std::cell::RefCell::new(&mut sink);
+            // Pages handed to the callback, to report after a panic.
+            let sent = std::cell::Cell::new(0usize);
             let outcome = catch_unwind(AssertUnwindSafe(|| {
                 let mut on_page = |number: usize, image: DynamicImage| {
+                    sent.set(sent.get() + 1);
                     (sink_cell.borrow_mut())(&thread_handle, ScanEvent::Page { number, image })
                 };
                 run_engine(
@@ -430,6 +437,7 @@ fn start_platform(
                 // A panic in the caller's callback (or a bug): stop the scan.
                 thread_flag.store(true, std::sync::atomic::Ordering::Release);
                 ScanOutcome {
+                    delivered: sent.get(),
                     error: Some(ScanError::new(
                         "The scan stopped because of an internal error.",
                     )),

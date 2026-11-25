@@ -629,7 +629,8 @@ impl ScanEvent {
 /// (Windows and Linux) or on the main thread, from its run loop (macOS), so a
 /// GUI app that already runs its loop there needs nothing more. The last
 /// event is always `"done"`. An exception from the callback is reported
-/// through `sys.unraisablehook` and stops the scan. Only one scan runs at a
+/// through `sys.unraisablehook` and stops the scan, which then ends with an
+/// ordinary error (not a cancel). Only one scan runs at a
 /// time: a second `start_scan` raises `ScanError` at once.
 #[pyfunction]
 #[pyo3(signature = (
@@ -657,25 +658,85 @@ fn start_scan(
         return Err(PyTypeError::new_err("on_event must be callable"));
     }
     let options = build_options(device, source, dpi, color, duplex, timeout, false)?;
+    // The callback and what it raised belong to the scan's thread; the callback
+    // is dropped there too, with the GIL held, when `done` has been delivered.
+    let mut on_event = Some(on_event);
+    let mut raised: Option<String> = None;
     let started = py.detach(|| {
         core::start_scan(&options, move |handle, event| {
             Python::attach(|py| {
-                let handle = ScanHandle {
+                let scan = ScanHandle {
                     handle: handle.clone(),
                 };
-                let event = make_event(py, handle.clone(), event);
-                let result = event.and_then(|event| on_event.call1(py, (event,)));
-                if let Err(error) = result {
-                    handle.handle.cancel();
-                    error.write_unraisable(py, Some(on_event.bind(py)));
+                let last = matches!(event, core::ScanEvent::Done(_));
+                let event = match event {
+                    // A callback that raised did not stop the scan on purpose: its
+                    // end is an ordinary error, not a cancel the program would
+                    // take for the user pressing Stop.
+                    core::ScanEvent::Done(mut outcome) if raised.is_some() => {
+                        let why = raised.take().unwrap_or_default();
+                        outcome.error = Some(core::ScanError::new(format!(
+                            "The scan was stopped because the on_event callback raised an exception: {why}"
+                        )));
+                        core::ScanEvent::Done(outcome)
+                    }
+                    other => other,
+                };
+                if let Some(callback) = &on_event
+                    // After an exception the callback hears nothing more but `done`.
+                    && (raised.is_none() || last)
+                {
+                    let result = make_event(py, scan.clone(), event)
+                        .and_then(|event| callback.call1(py, (event,)));
+                    if let Err(error) = result {
+                        scan.handle.cancel();
+                        if raised.is_none() {
+                            raised = Some(error.to_string());
+                        }
+                        error.write_unraisable(py, Some(callback.bind(py)));
+                    }
+                }
+                if last {
+                    // Dropped here, with the GIL, not at some later call.
+                    drop(on_event.take());
                 }
             });
         })
     });
     match started {
-        Ok(handle) => Ok(ScanHandle { handle }),
+        Ok(handle) => {
+            remember_running(&handle);
+            Ok(ScanHandle { handle })
+        }
         Err(e) => Err(scan_error(py, e, Vec::new(), 0)),
     }
+}
+
+/// Scans that may still be running, for the exit hook.
+static RUNNING: Mutex<Vec<core::ScanHandle>> = Mutex::new(Vec::new());
+
+fn remember_running(handle: &core::ScanHandle) {
+    let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    running.retain(|h| !h.is_done());
+    if !handle.is_done() {
+        running.push(handle.clone());
+    }
+}
+
+/// Run at interpreter exit: stop any scan still running and wait for it (GIL
+/// released), so its thread does not call into a finalizing interpreter and
+/// the scanner is told to stop.
+#[pyfunction]
+fn _stop_running(py: Python<'_>) {
+    let running = std::mem::take(&mut *RUNNING.lock().unwrap_or_else(|e| e.into_inner()));
+    for handle in &running {
+        handle.cancel();
+    }
+    py.detach(|| {
+        for handle in &running {
+            handle.wait_timeout(Duration::from_secs(10));
+        }
+    });
 }
 
 fn make_event(py: Python<'_>, scan: ScanHandle, event: core::ScanEvent) -> PyResult<ScanEvent> {
@@ -726,6 +787,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(list_scanners, m)?)?;
     m.add_function(wrap_pyfunction!(scan, m)?)?;
     m.add_function(wrap_pyfunction!(start_scan, m)?)?;
+    m.add_function(wrap_pyfunction!(_stop_running, m)?)?;
     m.add_function(wrap_pyfunction!(cancel, m)?)?;
     m.add_function(wrap_pyfunction!(stuck_driver_threads, m)?)?;
     m.add_function(wrap_pyfunction!(save, m)?)?;

@@ -59,7 +59,7 @@ struct Events {
     int cancel_at;           /* cancel from the callback at this page */
     int pages;
     int progress;
-    int done;
+    volatile int done;       /* read by the main thread while the callback sets it */
     int after_done;          /* events seen after Done: must stay 0 */
     PagescanStatus status;
     size_t delivered;
@@ -132,6 +132,7 @@ static void test_events_with_the_sane_test_scanner(void) {
     PagescanOptions *options = NULL;
     PagescanScan *scan = NULL;
     PagescanScan *second = NULL;
+    PagescanScan *first = NULL;
     struct Events seen;
 
     CHECK(pagescan_options_new("test:0", &options) == PAGESCAN_STATUS_OK);
@@ -172,17 +173,27 @@ static void test_events_with_the_sane_test_scanner(void) {
     seen.release = 1;
     pagescan_scan_wait(scan);
     CHECK(seen.done == 1 && seen.status == PAGESCAN_STATUS_CANCELLED);
-    pagescan_scan_free(scan);
+    /* Kept: its cancel must not reach the scans below. */
+    first = scan;
 
-    /* A scan that was never started cannot be cancelled by an old handle,
-     * and the library works again. */
+    /* The old handle's cancel does nothing to a later scan. */
     CHECK(pagescan_options_set_source(options, PAGESCAN_SOURCE_FLATBED, NULL) == PAGESCAN_STATUS_OK);
     memset(&seen, 0, sizeof seen);
     CHECK(pagescan_start_scan(options, on_event, &seen, &scan) == PAGESCAN_STATUS_OK);
+    pagescan_scan_cancel(first);
     pagescan_scan_wait(scan);
     CHECK(seen.status == PAGESCAN_STATUS_OK && seen.pages == 1);
-    /* Freeing a handle mid-scan does not stop the scan. */
     pagescan_scan_free(scan);
+    pagescan_scan_free(first);
+
+    /* Freeing a handle mid-scan does not stop the scan: it still finishes,
+     * with its Done event, and the callback and user_data stay in use. */
+    memset(&seen, 0, sizeof seen);
+    CHECK(pagescan_start_scan(options, on_event, &seen, &scan) == PAGESCAN_STATUS_OK);
+    pagescan_scan_free(scan);
+    while (!seen.done) {
+    }
+    CHECK(seen.status == PAGESCAN_STATUS_OK && seen.pages == 1);
     pagescan_options_free(options);
     CHECK(pagescan_stuck_driver_threads() == 0);
 }

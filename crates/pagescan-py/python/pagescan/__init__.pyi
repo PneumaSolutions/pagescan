@@ -170,7 +170,9 @@ def start_scan(
     the main thread from its run loop (macOS: the run loop must be running, as
     any GUI toolkit's is). Keep it short, hand work to your UI the way your
     toolkit does, and never block in it. An exception from it is reported
-    through ``sys.unraisablehook`` and stops the scan.
+    through ``sys.unraisablehook`` and stops the scan, which then ends with an
+    ordinary ScanError in ``done`` (``code`` is None, not "cancelled"). The
+    callback is released when ``done`` has been delivered.
 
     Only one scan runs at a time: a second ``start_scan`` raises ScanError at
     once. Failures that come later (unknown device, scanner not answering)

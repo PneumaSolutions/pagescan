@@ -803,16 +803,28 @@ pub fn scan(
 ) -> ScanOutcome {
     let activity = Activity::new(options.timeout);
     let mut delivery = Pages::new(on_page).with_activity(activity.clone());
-    // Before anything is started: a feeder scan the printer says cannot work.
-    if wants_feeder(options)
-        && let Err(error) = check_feeder(&options.device)
-    {
-        return ScanOutcome {
-            error: Some(error),
-            ..ScanOutcome::default()
-        };
-    }
+    // The scan's own flag is the current one from the start, so a cancel
+    // during the check below is not lost.
     adopt_scan(&stop);
+    // Before anything is started: a feeder scan the printer says cannot work.
+    if wants_feeder(options) {
+        let checked = check_feeder(&options.device);
+        if stop.load(Ordering::Acquire) {
+            return ScanOutcome {
+                error: Some(
+                    ScanError::new(crate::common::CANCELLED_MESSAGE)
+                        .with_kind(crate::ErrorKind::Cancelled),
+                ),
+                ..ScanOutcome::default()
+            };
+        }
+        if let Err(error) = checked {
+            return ScanOutcome {
+                error: Some(error),
+                ..ScanOutcome::default()
+            };
+        }
+    }
     let (sender, receiver) = mpsc::channel();
     let state = Arc::new(Mutex::new(CaptureState {
         pages: vec![],
@@ -920,11 +932,14 @@ pub fn scan(
     let error = match result {
         _ if abandoned.is_some() => Some(ScanError::new(abandoned.unwrap_or_default())),
         // Our own reason for stopping (cancel, timeout, limits, bad page).
-        Ok(()) | Err(_) if failure.is_some() => Some(ScanError {
-            message: failure.unwrap_or_default(),
-            hresult: result.err().map(|e| e.code().0 as u32),
-            kind: crate::ErrorKind::Other,
-        }),
+        Ok(()) | Err(_) if failure.is_some() => {
+            let code = result.err().map(|e| e.code().0 as u32);
+            Some(ScanError {
+                message: failure.unwrap_or_default(),
+                hresult: code.filter(|c| *c != FEEDER_EMPTY_MARKER && *c != FEEDER_JAM_MARKER),
+                kind: code.map_or(crate::ErrorKind::Other, kind_of),
+            })
+        }
         Ok(()) if incomplete => Some(ScanError::new(
             "The scanner ended the transfer with an incomplete page.",
         )),
@@ -957,17 +972,21 @@ impl Drop for StopOnUnwind<'_> {
     }
 }
 
-/// Whether the scanner says its document feeder has no paper ready.
-/// `false` when the scanner does not say, so a driver without the property
-/// is never refused.
-pub(crate) fn feeder_empty(root: &IWiaPropertyStorage) -> bool {
-    number(root, WIA_DPS_DOCUMENT_HANDLING_STATUS)
-        .is_ok_and(|status| (status as u32) & FEED_READY == 0)
+/// Whether the device is the eSCL class driver's.
+pub(crate) fn is_escl(device: &str) -> bool {
+    pnp::facts(&pnp::imaging_devices(), device).escl
+}
+
+/// Whether the printer says paper is still in its feeder.
+pub(crate) fn feeder_still_loaded(device: &str) -> bool {
+    printer_status_url(device)
+        .and_then(|url| crate::common::escl::adf_state(&url))
+        .is_some_and(|state| state == crate::common::escl::AdfState::Loaded)
 }
 
 /// Whether the options ask for the document feeder (as far as is known
 /// before the scanner's sources are read).
-fn wants_feeder(options: &ScanOptions) -> bool {
+pub(crate) fn wants_feeder(options: &ScanOptions) -> bool {
     match &options.source {
         SourceChoice::Feeder => true,
         SourceChoice::Auto => options.duplex,
@@ -976,15 +995,11 @@ fn wants_feeder(options: &ScanOptions) -> bool {
     }
 }
 
-/// Refuse a feeder scan the printer says cannot work (an empty feeder, a
-/// jam), when it can be asked: the eSCL class driver does not notice an empty
-/// feeder, scans the flatbed instead and reports success. Anything unknown,
-/// such as a scanner without an eSCL status page, passes.
-fn check_feeder(device: &str) -> std::result::Result<(), ScanError> {
+/// The printer's status address, from the eSCL class driver's own record for
+/// the scanner (the eSCL node, or the node that shares its container).
+fn printer_status_url(device: &str) -> Option<String> {
     let imaging = pnp::imaging_devices();
     let mine = pnp::facts(&imaging, device);
-    // The eSCL record belongs to the scanner's eSCL node; the same
-    // physical device under its other ID shares the container.
     let root = mine.escl_root.or_else(|| {
         let container = mine.container?;
         imaging.iter().find_map(|d| {
@@ -993,8 +1008,16 @@ fn check_feeder(device: &str) -> std::result::Result<(), ScanError> {
                 .then_some(facts.escl_root)
                 .flatten()
         })
-    });
-    match root.and_then(|r| crate::common::escl::status_host_from_root(&r)) {
+    })?;
+    crate::common::escl::status_host_from_root(&root)
+}
+
+/// Refuse a feeder scan the printer says cannot work (an empty feeder, a
+/// jam), when it can be asked: the eSCL class driver does not notice an empty
+/// feeder, scans the flatbed instead and reports success. Anything unknown,
+/// such as a scanner without an eSCL status page, passes.
+pub(crate) fn check_feeder(device: &str) -> std::result::Result<(), ScanError> {
+    match printer_status_url(device) {
         Some(url) => crate::common::escl::check_feeder(&url),
         None => Ok(()),
     }
@@ -1036,9 +1059,15 @@ fn run(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> Result<()> {
     let known = pnp::facts(&pnp::imaging_devices(), &options.device)
         .container
         .is_some();
-    let tries = if known { OPEN_TRIES } else { 0 };
+    // A flatbed scan does not need WIA 2.0, so only a feeder scan waits for it.
+    let tries = if known && wants_feeder(options) {
+        OPEN_TRIES
+    } else {
+        0
+    };
     let mut opened = 0;
     let mut device = device;
+    let mut on_twin = false;
     let wia2 = loop {
         let result = unsafe { manager()?.CreateDevice(0, &device) }
             .and_then(|root| Ok((source_items(&root)?, root)));
@@ -1051,6 +1080,7 @@ fn run(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> Result<()> {
                 opened += 1;
                 device = match wia2_sibling(&options.device) {
                     Some(other) => {
+                        on_twin = true;
                         debug(&format!(
                             "WIA 2.0 does not list {}; trying {other}",
                             options.device
@@ -1083,6 +1113,14 @@ fn run(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> Result<()> {
     loop {
         let result = (|| {
             let (source, item) = pick(&sources, options)?;
+            if source.kind == SourceKind::Feeder
+                && !wants_feeder(options)
+                && let Err(refusal) = check_feeder(&options.device)
+            {
+                let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+                state.failure.get_or_insert(refusal.message.clone());
+                return Err(Error::new(feeder_marker(refusal.kind), refusal.message));
+            }
             configure(options, source, item)?;
             let callback: IWiaTransferCallback = Callback {
                 state: state.clone(),
@@ -1103,6 +1141,18 @@ fn run(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> Result<()> {
                     return Err(e);
                 }
                 attempt += 1;
+            }
+            // The twin may lack what was asked of the scanner (the feeder, two
+            // sides, a resolution): WIA 1.0 on the device as the caller named
+            // it may still do it, as long as nothing was scanned yet.
+            Err(e)
+                if on_twin
+                    && !started(state)
+                    && !is_busy(&e)
+                    && ![FEEDER_EMPTY_MARKER, FEEDER_JAM_MARKER].contains(&(e.code().0 as u32)) =>
+            {
+                debug(&format!("WIA 2.0 on the twin failed ({e}); using WIA 1.0"));
+                return wia1::scan(options, state);
             }
             other => return other,
         }
@@ -1142,11 +1192,33 @@ fn wait_unless_stopped(state: &Arc<Mutex<CaptureState>>, wait: Duration) -> bool
     true
 }
 
+/// Private HRESULTs (customer bit set) that carry a feeder refusal from the
+/// scan thread to the outcome, since the thread can only return an `Error`.
+const FEEDER_EMPTY_MARKER: u32 = 0xA0F0_E001;
+const FEEDER_JAM_MARKER: u32 = 0xA0F0_E002;
+
+pub(crate) fn feeder_marker(kind: crate::ErrorKind) -> HRESULT {
+    HRESULT(match kind {
+        crate::ErrorKind::FeederJam => FEEDER_JAM_MARKER,
+        _ => FEEDER_EMPTY_MARKER,
+    } as i32)
+}
+
+/// What kind of failure a WIA code (or one of the markers above) is.
+fn kind_of(code: u32) -> crate::ErrorKind {
+    match code {
+        0x80210003 | FEEDER_EMPTY_MARKER => crate::ErrorKind::FeederEmpty,
+        0x80210002 | FEEDER_JAM_MARKER => crate::ErrorKind::FeederJam,
+        _ => crate::ErrorKind::Other,
+    }
+}
+
 fn scan_error(e: Error) -> ScanError {
+    let code = e.code().0 as u32;
     ScanError {
         message: explain(&e),
-        hresult: Some(e.code().0 as u32),
-        kind: crate::ErrorKind::Other,
+        hresult: (code != FEEDER_EMPTY_MARKER && code != FEEDER_JAM_MARKER).then_some(code),
+        kind: kind_of(code),
     }
 }
 

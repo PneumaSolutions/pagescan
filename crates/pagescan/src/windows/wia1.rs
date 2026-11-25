@@ -277,6 +277,18 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
         ));
     }
     let feeder = chosen.source.kind == SourceKind::Feeder;
+    // A source that only turned out to be the feeder now: ask the printer.
+    if feeder
+        && !super::wants_feeder(options)
+        && let Err(refusal) = super::check_feeder(&options.device)
+    {
+        let mut state = state.lock().map_err(|e| error(e.to_string()))?;
+        state.failure.get_or_insert(refusal.message.clone());
+        return Err(Error::new(
+            super::feeder_marker(refusal.kind),
+            refusal.message,
+        ));
+    }
     let storage: IWiaPropertyStorage = chosen.item.cast()?;
     let select = if feeder {
         feeder_select(&root_storage, options.duplex)
@@ -318,7 +330,9 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
         state: state.clone(),
     }
     .into();
-    let mut guard = crate::common::feedguard::FeedGuard::new();
+    // Only for the eSCL class driver, which scans the flatbed when the
+    // feeder is empty instead of saying so.
+    let mut guard = super::is_escl(&options.device).then(crate::common::feedguard::FeedGuard::new);
     loop {
         // A cancel, timeout or abandon while waiting for room in the caller's queue must not start another sheet:
         // the driver can feed one before its first callback could refuse it.
@@ -331,22 +345,6 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
                 crate::MAXIMUM_PAGES
             )));
         }
-        // Checked before every sheet: a driver (eSCL's) that is asked to feed
-        // from an empty feeder scans the flatbed instead of saying so, and
-        // would never stop.
-        // After a sheet, a driver that has run out of paper may put its source
-        // selection back to the flatbed, which is then what the next transfer
-        // would scan.
-        let fell_back = feeder
-            && state.lock().map_err(|e| error(e.to_string()))?.total() > 0
-            && number(&root_storage, WIA_DPS_DOCUMENT_HANDLING_SELECT)
-                .is_ok_and(|now| (now as u32) & (FEEDER | DUPLEX) == 0);
-        if fell_back || (feeder && super::feeder_empty(&root_storage)) {
-            if state.lock().map_err(|e| error(e.to_string()))?.total() > 0 {
-                return Ok(());
-            }
-            return Err(error("The document feeder is empty."));
-        }
         let mut attempt = 0;
         let result = loop {
             let result = transfer_page(&transfer, &callback);
@@ -354,8 +352,8 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
             match &result {
                 Err(e) if e.code() == HTTP_SERVICE_UNAVAILABLE && attempt < 5 => {
                     attempt += 1;
-                    std::thread::sleep(std::time::Duration::from_secs(3));
-                    if stopped(&*state.lock().map_err(|e| error(e.to_string()))?).is_some() {
+                    // In short steps, so a cancel is not kept waiting.
+                    if !super::wait_unless_stopped(state, std::time::Duration::from_secs(3)) {
                         break result;
                     }
                 }
@@ -388,7 +386,18 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
         drop(bytes);
         // A driver that cannot say its feeder is empty scans the flatbed
         // instead: blank pages, or the same page again. End the feed there.
-        if feeder && !guard.accept(&page) {
+        if let Some(guard) = guard.as_mut()
+            && feeder
+            && !guard.accept(&page)
+        {
+            // Normally the end of the job: the paper ran out and the driver
+            // went on to the flatbed. If the printer still reports paper in
+            // the feeder, the job was cut short, which must not look complete.
+            if super::feeder_still_loaded(&options.device) {
+                return Err(error(
+                    "The scan stopped early: the scanner still reports paper in the feeder, but sent a blank or repeated page.",
+                ));
+            }
             return Ok(());
         }
         add_page(&mut *state.lock().map_err(|e| error(e.to_string()))?, page)?;

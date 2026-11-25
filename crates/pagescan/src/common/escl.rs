@@ -13,7 +13,7 @@ use crate::{ErrorKind, ScanError};
 use std::{
     io::{Read, Write},
     net::{IpAddr, SocketAddr, TcpStream},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// What the feeder reports.
@@ -35,7 +35,9 @@ const MAXIMUM_RESPONSE: u64 = 64 * 1024;
 /// namespace prefix the device uses (`scan:AdfState`, `AdfState`, ...).
 pub(crate) fn parse_adf_state(document: &str) -> Option<AdfState> {
     let start = document.find("AdfState>")? + "AdfState>".len();
-    let value = document[start..].split('<').next()?.trim();
+    // Only a complete value counts: the closing tag must have arrived.
+    let (value, _) = document[start..].split_once('<')?;
+    let value = value.trim();
     Some(match value {
         "ScannerAdfLoaded" => AdfState::Loaded,
         "ScannerAdfEmpty" => AdfState::Empty,
@@ -115,23 +117,40 @@ fn is_local(ip: IpAddr) -> bool {
     }
 }
 
-/// GET `path` from `address` and return the body text, only for a 200.
+/// The whole probe, connecting and reading, may take at most this long: it
+/// runs before the scan's own timeout and cancel are in place.
+const TOTAL_DEADLINE: Duration = Duration::from_secs(5);
+
+/// GET `path` from `address` and return what came back, only for a 200. Reads
+/// until the feeder state has arrived, the connection ends, the response is
+/// too big, or the deadline passes, and uses whatever arrived by then.
 fn get(address: SocketAddr, host: &str, path: &str) -> Option<String> {
+    let deadline = Instant::now() + TOTAL_DEADLINE;
     let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).ok()?;
-    stream.set_read_timeout(Some(READ_TIMEOUT)).ok()?;
     stream.set_write_timeout(Some(READ_TIMEOUT)).ok()?;
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/xml\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(request.as_bytes()).ok()?;
     let mut response = Vec::new();
-    stream
-        .take(MAXIMUM_RESPONSE)
-        .read_to_end(&mut response)
-        .ok()?;
+    let mut chunk = [0u8; 4096];
+    loop {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        stream
+            .set_read_timeout(Some(left.min(READ_TIMEOUT).max(Duration::from_millis(1))))
+            .ok()?;
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => response.extend_from_slice(&chunk[..n]),
+        }
+        let text = String::from_utf8_lossy(&response);
+        // Enough: the state is there, whether or not the device closes.
+        if parse_adf_state(&text).is_some() || response.len() as u64 >= MAXIMUM_RESPONSE {
+            break;
+        }
+    }
     let text = String::from_utf8_lossy(&response);
-    let status_line = text.lines().next()?;
-    if !status_line.contains(" 200") {
+    if !text.lines().next()?.contains(" 200") {
         return None;
     }
     Some(text.into_owned())
@@ -276,6 +295,54 @@ mod tests {
             Some("http://[fd00::2]/")
         );
         assert_eq!(status_host_from_root("ftp://x/").as_deref(), None);
+    }
+
+    /// A printer that sends the status and then keeps the connection open,
+    /// and one that sends a byte now and then, must not hold the probe.
+    #[test]
+    fn a_printer_that_never_closes_or_trickles_does_not_hold_the_probe() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            // Keeps the connection open after the answer.
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request);
+                let body = status("ScannerAdfEmpty");
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\n\r\n{body}"
+                );
+                std::thread::sleep(Duration::from_secs(20));
+            }
+        });
+        let started = Instant::now();
+        let error = check_feeder(&format!("http://127.0.0.1:{port}/")).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::FeederEmpty);
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request);
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\n\r\n");
+                for _ in 0..40 {
+                    if stream.write_all(b" ").is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+        });
+        let started = Instant::now();
+        assert!(check_feeder(&format!("http://127.0.0.1:{port}/")).is_ok());
+        assert!(
+            started.elapsed() < Duration::from_secs(7),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

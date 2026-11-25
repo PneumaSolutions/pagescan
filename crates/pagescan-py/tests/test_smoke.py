@@ -288,8 +288,13 @@ def test_a_callback_exception_is_reported_and_stops_the_scan(monkeypatch):
     got = Collector(boom)
     handle = pagescan.start_scan("test:0", got, **FEEDER)
     assert handle.wait(30)
-    assert got.done.cancelled
+    done = got.done
+    # Its own bug, not "the user stopped it".
+    assert not done.cancelled and not done.ok
+    assert done.error.code is None and "callback bug" in str(done.error)
     assert reported and all(isinstance(e, RuntimeError) for e in reported)
+    # Nothing but `done` after the exception.
+    assert [e.kind for e in got.events].count("page") == 1
     # Not left busy.
     again = Collector()
     assert pagescan.start_scan("test:0", again, source="flatbed", dpi=75).wait(30)
@@ -316,3 +321,37 @@ def test_start_scan_checks_its_arguments():
         pagescan.start_scan("x", print, color="purple")
     with pytest.raises(pagescan.ScanError, match="DPI"):
         pagescan.start_scan("x", print, dpi=10)
+
+
+@needs_sane
+def test_the_callback_is_released_when_done_is_delivered():
+    import gc
+    import weakref
+
+    class Callback:
+        def __call__(self, event):
+            pass
+
+    callback = Callback()
+    ref = weakref.ref(callback)
+    handle = pagescan.start_scan("test:0", callback, source="flatbed", dpi=75)
+    del callback
+    assert handle.wait(30)
+    gc.collect()
+    assert ref() is None
+
+
+@needs_sane
+def test_a_scan_still_running_at_interpreter_exit_is_stopped_cleanly():
+    import subprocess
+    import textwrap
+
+    code = textwrap.dedent(
+        """
+        import pagescan, time
+        pagescan.start_scan("test:0", lambda e: time.sleep(0.05),
+                            source="feeder", dpi=300, color="color")
+        """
+    )
+    done = subprocess.run([sys.executable, "-I", "-c", code], timeout=60)
+    assert done.returncode == 0

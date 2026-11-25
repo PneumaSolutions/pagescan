@@ -156,11 +156,11 @@ typedef int32_t (*PagescanPageCallback)(size_t number,
 // running). Never assume it is the thread that called
 // [`pagescan_start_scan`], and note it may run before that call returns. The
 // events of one scan arrive one at a time, in order, and the last is always
-// `PAGESCAN_EVENT_DONE`, delivered exactly once. Return quickly. It must not
+// `PAGESCAN_EVENT_KIND_DONE`, delivered exactly once. Return quickly. It must not
 // unwind (C++ exceptions, `longjmp`), and must not call
 // [`pagescan_scan_wait`] or [`pagescan_scan_free`] on its own scan. It may
 // call [`pagescan_scan_cancel`] (on [`pagescan_event_scan`]), and, once it has
-// seen `PAGESCAN_EVENT_DONE`, start the next scan.
+// seen `PAGESCAN_EVENT_KIND_DONE`, start the next scan.
 typedef void (*PagescanEventCallback)(const struct PagescanEvent *event, void *user_data);
 
 #ifdef __cplusplus
@@ -346,13 +346,17 @@ enum PagescanStatus pagescan_scan(const struct PagescanOptions *options,
 // `on_event` is required, and so is `out_scan`. `options` is read once and
 // may be freed after the call returns. On `PAGESCAN_STATUS_OK`, `*out_scan`
 // is a handle to free with [`pagescan_scan_free`]. The pages arrive as
-// `PAGESCAN_EVENT_PAGE` events and are not kept. `user_data` must stay valid
-// until the `PAGESCAN_EVENT_DONE` callback has returned.
+// `PAGESCAN_EVENT_KIND_PAGE` events and are not kept. `user_data` must stay valid
+// until the `PAGESCAN_EVENT_KIND_DONE` callback has returned.
 //
-// Only one scan runs at a time, on every platform: while one does, this
-// fails at once with `PAGESCAN_STATUS_ERROR`, and no callback is made. Other
-// failures (an unknown device, a scanner that does not answer) arrive in the
-// `PAGESCAN_EVENT_DONE` event.
+// If this returns anything but `PAGESCAN_STATUS_OK`, no scan was started, no
+// callback was or will be made, and `*out_scan` is NULL, so `user_data` can be
+// freed at once. That covers a bad argument, a bad DPI, and a scan already
+// running (only one scan runs at a time, on every platform). Failures that
+// come later (an unknown device, a scanner that does not answer) arrive in
+// the `PAGESCAN_EVENT_KIND_DONE` event. On macOS, a scan refused because a
+// scanner search is running, or because the main run loop never ran it, also
+// arrives as a Done event with an error status, since it is only known then.
 //
 // Threads: unlike [`pagescan_scan`], this does not block, so it may be called
 // from a UI thread, and on macOS from any thread (the scan itself runs from
@@ -364,15 +368,15 @@ enum PagescanStatus pagescan_start_scan(const struct PagescanOptions *options,
 
 // Stop a scan. Does not block; safe from any thread, including the scan's
 // own callback; does nothing once the scan has ended. The scan ends with a
-// `PAGESCAN_EVENT_DONE` event whose status is `PAGESCAN_STATUS_CANCELLED`.
+// `PAGESCAN_EVENT_KIND_DONE` event whose status is `PAGESCAN_STATUS_CANCELLED`.
 // It reaches only this scan.
 void pagescan_scan_cancel(const struct PagescanScan *scan);
 
-// Whether the scan has ended and its `PAGESCAN_EVENT_DONE` callback has
+// Whether the scan has ended and its `PAGESCAN_EVENT_KIND_DONE` callback has
 // returned. False for NULL.
 bool pagescan_scan_is_done(const struct PagescanScan *scan);
 
-// Block until the scan has ended and its `PAGESCAN_EVENT_DONE` callback has
+// Block until the scan has ended and its `PAGESCAN_EVENT_KIND_DONE` callback has
 // returned. Never call it from the scan's own callback. On macOS it runs the
 // main run loop while it waits when called on the main thread (otherwise the
 // scan could never finish), which blocks the app's own event handling: a GUI

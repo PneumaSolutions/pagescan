@@ -17,6 +17,8 @@ Only one scan runs at a time on every platform; a second is refused with a
 ScanError. A scan that was stopped on purpose ends with ``code == "cancelled"``.
 """
 
+import atexit as _atexit
+
 from pagescan._native import (
     Device,
     Page,
@@ -35,7 +37,12 @@ from pagescan._native import (
     scan,
     start_scan,
     stuck_driver_threads,
+    _stop_running,
 )
+
+# A scan still running when the interpreter exits is stopped and waited for,
+# so its thread never calls into a finalizing interpreter.
+_atexit.register(_stop_running)
 
 __all__ = [
     "Device",

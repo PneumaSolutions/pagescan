@@ -153,6 +153,10 @@ stopped on purpose ends with `error.code == "cancelled"`; `event.ok` and
 `event.cancelled` say it in words. `event.scan` is the handle, so the callback
 can cancel without waiting for `start_scan` to return.
 
+**On macOS the scan needs the main run loop.** If it is not running (a plain
+script that sleeps or blocks on the main thread), the scan ends after 20
+seconds with an error in `done` that says so, instead of hanging.
+
 **Where the callback runs.** On Windows and Linux, on a thread the library
 starts for the scan. On macOS, on the main thread, from its run loop:
 ImageCaptureCore answers there, and the scan is driven by those answers, so
@@ -574,6 +578,12 @@ the eSCL driver's own record), and refuses an empty feeder (`FeederEmpty`,
 effort: a scanner without that page, one that does not answer, or any other
 platform behaves as before, so an empty feeder there can still scan the
 flatbed or end in the driver's own error. Do not rely on it for USB scanners.
+The printer's address is the one the Windows driver recorded; if the printer
+has moved and another eSCL device now holds that address, the answer may be
+for the wrong device. On a WIA 1.0 feeder job (the fallback) an eSCL class
+driver that falls back to the flatbed after the last sheet ends the job at a
+repeated or second blank page, and a job that stops while the printer still
+reports paper in the feeder is an error, not a complete scan.
 
 **macOS: source IDs.** On macOS, source IDs are always `flatbed` and
 `feeder`.

@@ -1523,74 +1523,141 @@ extern "C" fn poll(context: *mut std::ffi::c_void) {
 
 /// Begin a scan on the main thread, from any thread. The events are
 /// delivered from the main run loop.
+/// How long the main thread has to begin a scan that was started: a program
+/// that is not running its main run loop never will.
+const SCAN_START_WITHIN: Duration = Duration::from_secs(20);
+
+/// What the posted job needs; taken by whoever gets there first, the main
+/// thread's job or the watchdog that gives up on it.
+struct Pending {
+    options: ScanOptions,
+    sink: Sink,
+    slot: crate::common::busy::ScanSlot,
+    finisher: crate::common::handle::Finisher,
+    flag: Arc<AtomicBool>,
+}
+
 pub(crate) fn start(
     options: ScanOptions,
     sink: Sink,
     slot: crate::common::busy::ScanSlot,
 ) -> ScanHandle {
     let (handle, finisher) = ScanHandle::new();
-    let flag = handle.flag();
-    let handle_for_scan = handle.clone();
+    let pending = Arc::new(Mutex::new(Some(Pending {
+        flag: handle.flag(),
+        options,
+        sink,
+        slot,
+        finisher,
+    })));
+    let for_main = (pending.clone(), handle.clone());
     post_to_main_thread(Box::new(move || {
+        let (pending, handle) = for_main;
+        // Already given up on: the watchdog ended the scan.
+        let Some(pending) = pending.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
-        let activity = Activity::new(options.timeout);
-        let delegate = Delegate::new(mtm);
-        let mut scan = Scan {
-            handle: handle_for_scan,
-            options,
-            sink,
-            sink_broken: false,
-            activity,
-            delegate,
-            browser: None,
-            scanner: None,
-            unit: None,
-            folder: None,
-            state: State::Done,
-            error: None,
-            stop: None,
-            delivered: 0,
-            last_percent: -1,
-            seen_files: 0,
-            decode_failed: false,
-            flag: None,
-            busy: None,
-            slot: Some(slot),
-            finisher: Some(finisher),
-        };
-        // Refused while a scanner search runs: they share ImageCaptureCore.
-        match Busy::start() {
-            Ok(busy) => scan.busy = Some(busy),
-            Err(e) => {
-                scan.error = Some(e.message);
-                scan.state = State::Browsing {
-                    started: Instant::now(),
-                    local_done_at: None,
-                };
-                scan.finish();
-                return;
-            }
-        }
-        scan.flag = Some(ScanFlag::adopt(flag));
-        scan.delegate.events().cancel = scan.flag.as_ref().map(|f| f.0.clone());
-        let device = scan.options.device.clone();
-        scan.browser = Some(browse_start(&scan.delegate));
-        let started = Instant::now();
-        scan.state = State::Browsing {
-            started,
-            local_done_at: None,
-        };
-        let _ = device;
-        let shared: Shared = std::rc::Rc::new(RefCell::new(scan));
-        // A first look now, so a refusal or a cancel does not wait a poll.
-        let finished = shared.borrow_mut().advance();
-        if !finished {
-            schedule_poll(shared);
-        }
+        begin(mtm, handle, pending);
     }));
+    // If the main thread never runs the job (no run loop, or one that is
+    // blocked), end the scan with an error rather than leave it, and a caller
+    // waiting for it, hanging for good.
+    let watched = handle.clone();
+    let _ = std::thread::Builder::new()
+        .name("pagescan-start-watch".into())
+        .spawn(move || {
+            let until = Instant::now() + SCAN_START_WITHIN;
+            while Instant::now() < until {
+                if pending.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let Some(mut pending) = pending.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                return;
+            };
+            let outcome = ScanOutcome {
+                error: Some(ScanError::new(
+                    "The scan could not start because the program's main run loop is not running. On macOS scanning is driven by the main thread's run loop: keep it running (an AppKit app does), or use the blocking scan() on the main thread.",
+                )),
+                ..ScanOutcome::default()
+            };
+            // The next scan may start from the Done handler.
+            drop(pending.slot);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (pending.sink)(&watched, ScanEvent::Done(outcome))
+            }));
+            drop(pending.finisher);
+        });
     handle
+}
+
+/// On the main thread: set the scan up and hand it to the run loop's poll.
+fn begin(mtm: MainThreadMarker, handle: ScanHandle, pending: Pending) {
+    let Pending {
+        options,
+        sink,
+        slot,
+        finisher,
+        flag,
+    } = pending;
+    let activity = Activity::new(options.timeout);
+    // For the blocking scan(), which touches the clock when the caller's
+    // handler returns.
+    handle.set_activity(activity.clone());
+    let delegate = Delegate::new(mtm);
+    let mut scan = Scan {
+        handle,
+        options,
+        sink,
+        sink_broken: false,
+        activity,
+        delegate,
+        browser: None,
+        scanner: None,
+        unit: None,
+        folder: None,
+        state: State::Done,
+        error: None,
+        stop: None,
+        delivered: 0,
+        last_percent: -1,
+        seen_files: 0,
+        decode_failed: false,
+        flag: None,
+        busy: None,
+        slot: Some(slot),
+        finisher: Some(finisher),
+    };
+    // Refused while a scanner search runs: they share ImageCaptureCore.
+    match Busy::start() {
+        Ok(busy) => scan.busy = Some(busy),
+        Err(e) => {
+            scan.error = Some(e.message);
+            scan.state = State::Browsing {
+                started: Instant::now(),
+                local_done_at: None,
+            };
+            scan.finish();
+            return;
+        }
+    }
+    scan.flag = Some(ScanFlag::adopt(flag));
+    scan.delegate.events().cancel = scan.flag.as_ref().map(|f| f.0.clone());
+    scan.browser = Some(browse_start(&scan.delegate));
+    scan.state = State::Browsing {
+        started: Instant::now(),
+        local_done_at: None,
+    };
+    let shared: Shared = std::rc::Rc::new(RefCell::new(scan));
+    // A first look now, so a refusal or a cancel does not wait a poll.
+    let finished = shared.borrow_mut().advance();
+    if !finished {
+        schedule_poll(shared);
+    }
 }
 
 pub(crate) fn on_main_thread() -> bool {
@@ -1638,12 +1705,18 @@ pub fn scan(
     while ended.is_none() {
         while let Ok(event) = receiver.try_recv() {
             match event {
-                ScanEvent::Progress(event) => progress(event),
+                ScanEvent::Progress(event) => {
+                    progress(event);
+                    // The caller's time is not the scanner's: restart the
+                    // inactivity clock once their handler has returned.
+                    handle.touch_activity();
+                }
                 ScanEvent::Page { image, .. } if too_big.is_none() => {
                     if let Err(e) = pages.accept(image, |_| {}) {
                         too_big = Some(e);
                         handle.cancel();
                     }
+                    handle.touch_activity();
                 }
                 ScanEvent::Done(outcome) => ended = Some(outcome),
                 _ => {}

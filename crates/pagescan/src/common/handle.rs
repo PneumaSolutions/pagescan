@@ -11,6 +11,10 @@ struct Shared {
     cancel: Arc<AtomicBool>,
     done: Mutex<bool>,
     ended: Condvar,
+    /// The scan's inactivity clock, when it has one that a caller of the
+    /// blocking `scan` must touch after its own handlers run (macOS).
+    #[cfg(target_os = "macos")]
+    activity: Mutex<Option<crate::common::activity::Activity>>,
 }
 
 /// A scan started with [`crate::start_scan`]. Cheap to clone, and may be used
@@ -37,6 +41,8 @@ impl ScanHandle {
             cancel: Arc::new(AtomicBool::new(false)),
             done: Mutex::new(false),
             ended: Condvar::new(),
+            #[cfg(target_os = "macos")]
+            activity: Mutex::new(None),
         });
         (Self(shared.clone()), Finisher(shared))
     }
@@ -98,6 +104,18 @@ impl ScanHandle {
                 .0;
         }
         *done
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_activity(&self, activity: crate::common::activity::Activity) {
+        *self.0.activity.lock().unwrap_or_else(|e| e.into_inner()) = Some(activity);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn touch_activity(&self) {
+        if let Some(activity) = &*self.0.activity.lock().unwrap_or_else(|e| e.into_inner()) {
+            activity.touch();
+        }
     }
 
     pub(crate) fn flag(&self) -> Arc<AtomicBool> {
