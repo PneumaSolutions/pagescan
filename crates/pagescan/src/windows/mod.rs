@@ -24,7 +24,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use stream::PageBuffer;
 use windows::{
@@ -949,14 +949,67 @@ fn run(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> Result<()> {
         return wia1::scan(options, state);
     };
     debug("scanning through WIA 2.0");
-    let (source, item) = pick(&sources, &options.source)?;
-    configure(options, source, item)?;
-    let callback: IWiaTransferCallback = Callback {
-        state: state.clone(),
+    let mut attempt = 0;
+    loop {
+        let result = (|| {
+            let (source, item) = pick(&sources, &options.source)?;
+            configure(options, source, item)?;
+            let callback: IWiaTransferCallback = Callback {
+                state: state.clone(),
+            }
+            .into();
+            let transfer: IWiaTransfer = item.cast()?;
+            unsafe { transfer.Download(0, &callback) }
+        })();
+        match result {
+            // A network scanner answers "busy" (HTTP 503) for several seconds
+            // after the last job. Try again, with a growing wait, as long as
+            // nothing was scanned yet and nobody has stopped the scan.
+            Err(e) if is_busy(&e) && attempt < BUSY_WAITS.len() && !started(state) => {
+                debug(&format!(
+                    "the scanner is busy; trying again (attempt {attempt})"
+                ));
+                if !wait_unless_stopped(state, BUSY_WAITS[attempt]) {
+                    return Err(e);
+                }
+                attempt += 1;
+            }
+            other => return other,
+        }
     }
-    .into();
-    let transfer: IWiaTransfer = item.cast()?;
-    unsafe { transfer.Download(0, &callback) }
+}
+
+/// How long to wait before each new try when the scanner says it is busy.
+const BUSY_WAITS: [Duration; 6] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(3),
+    Duration::from_secs(3),
+    Duration::from_secs(3),
+    Duration::from_secs(3),
+];
+
+/// The scanner is busy, as opposed to broken (HTTP 503, or WIA's own code).
+fn is_busy(e: &Error) -> bool {
+    matches!(e.code().0 as u32, 0x801901F7 | 0x80210006)
+}
+
+/// Whether any page (or part of one) has arrived.
+fn started(state: &Arc<Mutex<CaptureState>>) -> bool {
+    let state = state.lock().unwrap_or_else(|e| e.into_inner());
+    state.total() > 0 || state.has_partial_page()
+}
+
+/// Sleep for `wait` in short steps; false if the scan was stopped meanwhile.
+fn wait_unless_stopped(state: &Arc<Mutex<CaptureState>>, wait: Duration) -> bool {
+    let until = Instant::now() + wait;
+    while Instant::now() < until {
+        if stopped(&state.lock().unwrap_or_else(|e| e.into_inner())).is_some() {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    true
 }
 
 fn scan_error(e: Error) -> ScanError {
@@ -973,6 +1026,8 @@ pub(crate) fn explain(e: &Error) -> String {
         0x80210003 => "The document feeder is empty.".into(),
         0x801901F7 => "The scanner is busy. Wait a few seconds and try again.".into(),
         0x80210006 => "The scanner is busy. Close other scanning programs and try again.".into(),
+        // WIA_S_NO_DEVICE_AVAILABLE: what a device ID that matches no scanner gives.
+        0x80210015 => crate::NOT_FOUND.into(),
         0x80210005 | 0x8021000a => {
             "The scanner is unavailable. Check its power and connection.".into()
         }

@@ -69,7 +69,7 @@ pub(crate) fn debug(message: &str) {
 /// The message when a saved device ID no longer matches a scanner. Device IDs
 /// can change (a USB bus address after a replug, a network address), so it
 /// says to look again; it does not name a command, which library callers lack.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub(crate) const NOT_FOUND: &str = "The scanner was not found. Check that it is switched on and connected, then look for scanners again: its ID may have changed.";
 
 /// A scanner.
