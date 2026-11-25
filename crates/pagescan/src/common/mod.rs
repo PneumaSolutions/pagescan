@@ -5,7 +5,7 @@
     allow(dead_code)
 )]
 pub(crate) mod activity;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub(crate) mod busy;
 pub mod decode;
 #[cfg_attr(
@@ -13,6 +13,7 @@ pub mod decode;
     allow(dead_code)
 )]
 pub(crate) mod delivery;
+pub(crate) mod handle;
 #[cfg(any(windows, target_os = "linux", test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod listing;
@@ -28,5 +29,4 @@ pub(crate) mod worker;
 
 /// The message of a scan that ended because the caller cancelled it. Every
 /// backend uses it, and [`crate::scan`] turns it into [`crate::ErrorKind::Cancelled`].
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub(crate) const CANCELLED_MESSAGE: &str = "The scan was cancelled.";

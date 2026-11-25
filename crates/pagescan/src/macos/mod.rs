@@ -19,8 +19,8 @@
 //! scan to PNG files in a private temp folder, decode them, then close the
 //! session and delete the folder.
 use crate::{
-    ColorMode, Device, MAXIMUM_PAGES, Progress, ScanError, ScanOptions, ScanOutcome, Source,
-    SourceChoice, SourceKind,
+    ColorMode, Device, MAXIMUM_PAGES, Progress, ScanError, ScanEvent, ScanHandle, ScanOptions,
+    ScanOutcome, Source, SourceChoice, SourceKind,
     common::{
         activity::Activity,
         delivery::{OnPage, Pages},
@@ -46,7 +46,7 @@ use objc2_image_capture_core::{
     ICScannerTransferMode,
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -66,10 +66,15 @@ static CURRENT: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 struct ScanFlag(Arc<AtomicBool>);
 
 impl ScanFlag {
-    fn begin() -> Self {
-        let flag = Arc::new(AtomicBool::new(false));
+    /// Make `flag`, the scan's own, the one [`cancel`] reaches.
+    fn adopt(flag: Arc<AtomicBool>) -> Self {
         *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(flag.clone());
         Self(flag)
+    }
+
+    #[cfg(test)]
+    fn begin() -> Self {
+        Self::adopt(Arc::new(AtomicBool::new(false)))
     }
 }
 
@@ -454,7 +459,7 @@ impl Drop for AppEvents {
 
 fn main_thread() -> Result<MainThreadMarker, ScanError> {
     MainThreadMarker::new()
-        .ok_or_else(|| ScanError::new("On macOS, scanning must be started from the main thread. (Listing scanners works from any thread.)"))
+        .ok_or_else(|| ScanError::new("On macOS, the blocking scan must be called from the main thread. (start_scan, and listing scanners, work from any thread.)"))
 }
 
 /// A stable ID for a device: persistent ID, else UUID, else name.
@@ -485,8 +490,31 @@ thread_local! {
 /// Start browsing for scanners and wait for local devices plus a grace
 /// period for network devices. Stop early once `want` is found.
 fn browse(delegate: &Delegate, want: Option<&str>) -> Retained<ICDeviceBrowser> {
+    let browser = browse_start(delegate);
+    let started = Instant::now();
+    let mut local_done_at: Option<Instant> = None;
+    delegate.pump_unless_cancelled(BROWSE_LIMIT, |events| {
+        if let Some(id) = want
+            && events.devices.iter().any(|d| device_id(d) == id)
+        {
+            return true;
+        }
+        if events.enumerated_local && local_done_at.is_none() {
+            local_done_at = Some(Instant::now());
+        }
+        // Some systems never send the "local devices enumerated" callback.
+        let since = local_done_at.unwrap_or(started + NETWORK_GRACE);
+        Instant::now() >= since + NETWORK_GRACE
+    });
+    browser
+}
+
+/// Point the (one) device browser at `delegate`, starting it on first use.
+/// Devices it already knows are copied into the delegate; the rest arrive as
+/// delegate calls.
+fn browse_start(delegate: &Delegate) -> Retained<ICDeviceBrowser> {
     let existing = BROWSER.with_borrow(Clone::clone);
-    let browser = if let Some(browser) = existing {
+    if let Some(browser) = existing {
         unsafe { browser.setDelegate(Some(ProtocolObject::from_ref(delegate))) };
         // A browser announces each device once, to the delegate it had then, so the ones it knows are read from it.
         let known: Vec<Retained<ICScannerDevice>> = unsafe { browser.devices() }
@@ -515,23 +543,7 @@ fn browse(delegate: &Delegate, want: Option<&str>) -> Retained<ICDeviceBrowser> 
         }
         BROWSER.with_borrow_mut(|slot| *slot = Some(browser.clone()));
         browser
-    };
-    let started = Instant::now();
-    let mut local_done_at: Option<Instant> = None;
-    delegate.pump_unless_cancelled(BROWSE_LIMIT, |events| {
-        if let Some(id) = want
-            && events.devices.iter().any(|d| device_id(d) == id)
-        {
-            return true;
-        }
-        if events.enumerated_local && local_done_at.is_none() {
-            local_done_at = Some(Instant::now());
-        }
-        // Some systems never send the "local devices enumerated" callback.
-        let since = local_done_at.unwrap_or(started + NETWORK_GRACE);
-        Instant::now() >= since + NETWORK_GRACE
-    });
-    browser
+    }
 }
 
 /// Clears the unretained delegate pointers that the browser and scanners
@@ -873,61 +885,503 @@ fn wanted_unit(
     Ok(want)
 }
 
-/// Ask the scanner to stop and give it [`CANCEL_GRACE`] to say it has.
-fn stop_scanner(delegate: &Delegate, scanner: &ICScannerDevice) {
-    unsafe { scanner.cancelScan() };
-    delegate.pump(CANCEL_GRACE, |e| e.completed.is_some());
+// ---------------------------------------------------------------------------
+// The scan: a state machine driven by the main run loop.
+//
+// ImageCaptureCore answers on the main thread's run loop. A scan therefore
+// never waits for it: each wait the old blocking code had (browse, open the
+// session, select the unit, scan, close) is a state with a deadline, and a
+// poll every 50 ms (a libdispatch timer on the main queue) looks at what the
+// delegate has heard and moves on. The app's own run loop runs it, so its
+// windows and Stop button work with no help from this library.
+
+type Sink = Box<dyn FnMut(&ScanHandle, ScanEvent) + Send>;
+
+enum State {
+    /// Waiting for the device browser to list the scanner.
+    Browsing {
+        started: Instant,
+        local_done_at: Option<Instant>,
+    },
+    /// A session an earlier call left open is being closed.
+    ClosingStale {
+        deadline: Instant,
+    },
+    /// Waiting for the session to open. `cancelled`: the scan was stopped
+    /// meanwhile, so the answer is awaited only to be able to close it.
+    Opening {
+        deadline: Instant,
+        cancelled: bool,
+    },
+    /// Session open; waiting for the scanner to report ready.
+    Ready {
+        deadline: Instant,
+    },
+    Selecting {
+        deadline: Instant,
+        kind: ICScannerFunctionalUnitType,
+    },
+    Scanning,
+    /// The scanner was told to stop; the scan then ends with `message`.
+    Stopping {
+        deadline: Instant,
+        message: String,
+    },
+    Closing {
+        deadline: Instant,
+    },
+    Done,
 }
 
-/// Scan into `folder`, reporting progress. Returns once the scanner reports
-/// completion, or with an error.
-fn run_scan(
-    delegate: &Delegate,
-    scanner: &ICScannerDevice,
-    options: &ScanOptions,
-    folder: &Path,
-    activity: &Activity,
-    progress: &mut impl FnMut(Progress),
-    mut page_ready: impl FnMut(&Path, &mut dyn FnMut(usize)) -> Result<(), String>,
-) -> Result<(), String> {
-    let kind = wanted_unit(&options.source, &available_units(scanner))?;
-    let unit = select_unit(delegate, scanner, kind)?;
-    configure(
-        options,
-        &unit,
-        kind == ICScannerFunctionalUnitType::DocumentFeeder,
-    )?;
-    unsafe {
-        scanner.setTransferMode(ICScannerTransferMode::FileBased);
-        let path = NSString::from_str(&folder.to_string_lossy());
-        scanner.setDownloadsDirectory(&NSURL::fileURLWithPath_isDirectory(&path, true));
-        scanner.setDocumentName(&NSString::from_str("page"));
-        scanner.setDocumentUTI(&NSString::from_str("public.png"));
+struct Scan {
+    handle: ScanHandle,
+    options: ScanOptions,
+    sink: Sink,
+    sink_broken: bool,
+    activity: Activity,
+    delegate: Retained<Delegate>,
+    browser: Option<Retained<ICDeviceBrowser>>,
+    scanner: Option<Retained<ICScannerDevice>>,
+    unit: Option<Retained<ICScannerFunctionalUnit>>,
+    folder: Option<tempfile::TempDir>,
+    state: State,
+    /// Why the scan failed, the first reason only.
+    error: Option<String>,
+    /// A reason the scan is being stopped (cancel, timeout, page limit).
+    stop: Option<(String, Instant)>,
+    delivered: usize,
+    last_percent: i32,
+    seen_files: usize,
+    decode_failed: bool,
+    // Released, in this order, when the scan ends.
+    flag: Option<ScanFlag>,
+    busy: Option<Busy>,
+    slot: Option<crate::common::busy::ScanSlot>,
+    finisher: Option<crate::common::handle::Finisher>,
+}
+
+impl Scan {
+    /// Deliver an event. A callback that panics ends the scan, and gets no
+    /// more events.
+    fn emit(&mut self, event: ScanEvent) {
+        if self.sink_broken {
+            return;
+        }
+        let (sink, handle) = (&mut self.sink, &self.handle);
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink(handle, event))).is_err() {
+            self.sink_broken = true;
+            if let Some(flag) = &self.flag {
+                flag.0.store(true, Ordering::Release);
+            }
+        }
     }
-    {
-        let mut events = delegate.events();
-        events.pages.clear();
-        events.completed = None;
-        events.device_error = None;
+
+    fn cancelled(&self) -> bool {
+        self.delegate.cancelled()
     }
-    unsafe { scanner.requestScan() };
-    let mut last_percent = -1;
-    let mut reported_pages = 0;
-    let mut seen_files = 0;
-    let mut stop: Option<(String, Instant)> = None;
-    loop {
-        run_briefly();
+
+    /// Record why the scan failed (the first reason wins) and start closing.
+    fn fail(&mut self, message: impl Into<String>) {
+        if self.error.is_none() {
+            self.error = Some(message.into());
+        }
+        self.begin_close();
+    }
+
+    fn begin_close(&mut self) {
+        let open = self
+            .scanner
+            .as_ref()
+            .is_some_and(|s| unsafe { s.hasOpenSession() });
+        if let (true, Some(scanner)) = (open, self.scanner.clone()) {
+            self.delegate.events().session_closed = false;
+            unsafe { scanner.requestCloseSession() };
+            self.state = State::Closing {
+                deadline: Instant::now() + CLOSE_TIMEOUT,
+            };
+        } else {
+            self.finish();
+        }
+    }
+
+    /// Ask the scanner to stop, then end with `message` once it says so.
+    fn stop_then_fail(&mut self, message: String) {
+        if let Some(scanner) = &self.scanner {
+            unsafe { scanner.cancelScan() };
+        }
+        self.state = State::Stopping {
+            deadline: Instant::now() + CANCEL_GRACE,
+            message,
+        };
+    }
+
+    /// One page file's worth of decoding and delivery.
+    fn deliver(&mut self, file: &Path) -> Result<(), String> {
+        let folder = self
+            .folder
+            .as_ref()
+            .map(|f| f.path().to_path_buf())
+            .ok_or("The scan folder is gone.")?;
+        let page = decode_page(&folder, file).map(|p| output::normalize(p, self.options.color))?;
+        decode::check_total_within(&[], &page, crate::MAXIMUM_SCAN_BYTES)?;
+        self.delivered += 1;
+        let number = self.delivered;
+        self.activity.touch();
+        self.emit(ScanEvent::Progress(Progress::PageDone(number)));
+        self.emit(ScanEvent::Page {
+            number,
+            image: page,
+        });
+        self.activity.touch();
+        Ok(())
+    }
+
+    /// Everything the scan has ended with: detach from ImageCaptureCore,
+    /// deliver pages that arrived late, delete the files, and say `Done`.
+    fn finish(&mut self) {
+        if matches!(self.state, State::Done) {
+            return;
+        }
+        self.state = State::Done;
+        self.detach();
+        // Pages that arrived after the last check, in order, even after an
+        // error, unless a page already failed to decode.
+        if !self.decode_failed {
+            let files = self.delegate.events().pages.clone();
+            for file in files.iter().take(MAXIMUM_PAGES).skip(self.delivered) {
+                if let Err(e) = self.deliver(file) {
+                    self.error.get_or_insert(e);
+                    break;
+                }
+            }
+        }
+        if let Some(folder) = self.folder.take()
+            && let Err(e) = folder.close()
+        {
+            crate::debug(&format!("could not delete the temporary folder: {e}"));
+        }
+        if self.error.is_none() && self.delivered == 0 {
+            self.error = Some("The scanner returned no pages.".into());
+        }
+        let outcome = ScanOutcome {
+            pages: vec![],
+            delivered: self.delivered,
+            error: self.error.take().map(ScanError::new),
+        };
+        // The next scan may start from the Done handler.
+        self.flag = None;
+        self.busy = None;
+        self.slot = None;
+        self.emit(ScanEvent::Done(crate::mark_cancelled(outcome)));
+        self.finisher = None;
+    }
+
+    /// Clear the unretained delegate pointers ImageCaptureCore holds.
+    fn detach(&mut self) {
+        unsafe {
+            if let Some(scanner) = &self.scanner {
+                scanner.setDelegate(None);
+            }
+            if let Some(browser) = &self.browser {
+                // Left running for the next call; see BROWSER.
+                browser.setDelegate(None);
+            }
+        }
+    }
+
+    /// Look at what the delegate has heard and move on. Returns true once the
+    /// scan is over.
+    fn advance(&mut self) -> bool {
+        // Several states may follow one another in one poll.
+        for _ in 0..8 {
+            let before = std::mem::discriminant(&self.state);
+            self.step();
+            if matches!(self.state, State::Done) {
+                return true;
+            }
+            if std::mem::discriminant(&self.state) == before {
+                break;
+            }
+        }
+        false
+    }
+
+    fn step(&mut self) {
+        let now = Instant::now();
+        if self.sink_broken && self.error.is_none() && !matches!(self.state, State::Done) {
+            // The caller's callback panicked: end the scan.
+            match self.state {
+                State::Scanning => {
+                    self.error = Some("The scan stopped because of an internal error.".into());
+                    self.stop_then_fail("The scan stopped because of an internal error.".into());
+                }
+                State::Stopping { .. } | State::Closing { .. } => {}
+                _ => self.fail("The scan stopped because of an internal error."),
+            }
+            return;
+        }
+        match &self.state {
+            State::Browsing {
+                started,
+                local_done_at,
+            } => {
+                let (started, mut local_done_at) = (*started, *local_done_at);
+                let (found, enumerated) = {
+                    let events = self.delegate.events();
+                    (
+                        events
+                            .devices
+                            .iter()
+                            .any(|d| device_id(d) == self.options.device),
+                        events.enumerated_local,
+                    )
+                };
+                if enumerated && local_done_at.is_none() {
+                    local_done_at = Some(now);
+                }
+                // Some systems never send the "local devices enumerated" callback.
+                let since = local_done_at.unwrap_or(started + NETWORK_GRACE);
+                let finished = found
+                    || self.cancelled()
+                    || now >= since + NETWORK_GRACE
+                    || now >= started + BROWSE_LIMIT;
+                if !finished {
+                    self.state = State::Browsing {
+                        started,
+                        local_done_at,
+                    };
+                    return;
+                }
+                if self.cancelled() {
+                    return self.fail(CANCELLED_MESSAGE);
+                }
+                let scanner = self
+                    .delegate
+                    .events()
+                    .devices
+                    .iter()
+                    .find(|d| device_id(d) == self.options.device)
+                    .cloned();
+                let Some(scanner) = scanner else {
+                    return self.fail(crate::NOT_FOUND);
+                };
+                self.open(scanner);
+            }
+            State::ClosingStale { deadline } => {
+                if self.delegate.events().session_closed || now >= *deadline {
+                    self.delegate.events().session_closed = false;
+                    self.request_open();
+                }
+            }
+            State::Opening {
+                deadline,
+                cancelled,
+            } => {
+                let (deadline, was_cancelled) = (*deadline, *cancelled);
+                let answer = self.delegate.events().session_opened.take();
+                if let Some(answer) = answer {
+                    return match answer {
+                        Err(e) => self.fail(e),
+                        Ok(()) if was_cancelled || self.cancelled() => self.fail(CANCELLED_MESSAGE),
+                        Ok(()) => {
+                            self.state = State::Ready {
+                                deadline: now + SELECT_TIMEOUT,
+                            };
+                        }
+                    };
+                }
+                if now >= deadline {
+                    return self.fail(if was_cancelled {
+                        CANCELLED_MESSAGE.to_string()
+                    } else {
+                        "The scanner did not respond. Check that it is on and connected."
+                            .to_string()
+                    });
+                }
+                if self.cancelled() && !was_cancelled {
+                    // The request goes on after a cancel, and an answer nobody
+                    // waits for leaves the session open, which makes every
+                    // later request fail. Wait for it, so it can be closed.
+                    self.state = State::Opening {
+                        deadline: now + SESSION_TIMEOUT,
+                        cancelled: true,
+                    };
+                }
+            }
+            State::Ready { deadline } => {
+                let deadline = *deadline;
+                let ready = {
+                    let events = self.delegate.events();
+                    events.ready || !events.selected.is_empty()
+                };
+                if self.cancelled() {
+                    return self.fail(CANCELLED_MESSAGE);
+                }
+                if ready || now >= deadline {
+                    self.choose_unit(now);
+                }
+            }
+            State::Selecting { deadline, kind } => {
+                let (deadline, kind) = (*deadline, *kind);
+                let (found, failure) = {
+                    let events = self.delegate.events();
+                    (
+                        events
+                            .selected
+                            .iter()
+                            .any(|(k, err)| *k == kind || err.is_some()),
+                        events.selected.iter().find_map(|(_, e)| e.clone()),
+                    )
+                };
+                if let Some(error) = failure {
+                    return self.fail(error);
+                }
+                if self.cancelled() && !found {
+                    return self.fail(CANCELLED_MESSAGE);
+                }
+                if !found && now < deadline {
+                    return;
+                }
+                let unit = self.scanner.as_ref().and_then(|s| selected_unit(s));
+                match unit {
+                    Some(unit) if found && unsafe { unit.r#type() } == kind => {
+                        self.start_scanning(unit, kind);
+                    }
+                    _ => self.fail("The scanner did not switch to the requested source."),
+                }
+            }
+            State::Scanning => self.step_scanning(now),
+            State::Stopping { deadline, message } => {
+                if self.delegate.events().completed.is_some() || now >= *deadline {
+                    let message = message.clone();
+                    self.fail(message);
+                }
+            }
+            State::Closing { deadline } => {
+                if self.delegate.events().session_closed || now >= *deadline {
+                    self.finish();
+                }
+            }
+            State::Done => {}
+        }
+    }
+
+    /// Browser found: take the scanner, close a stale session, open one.
+    fn open(&mut self, scanner: Retained<ICScannerDevice>) {
+        {
+            let mut events = self.delegate.events();
+            events.session_opened = None;
+            events.session_closed = false;
+            events.closed_error = None;
+            events.removed = false;
+            events.ready = false;
+            events.selected.clear();
+            events.device_error = None;
+        }
+        unsafe { scanner.setDelegate(Some(ProtocolObject::from_ref(&*self.delegate))) };
+        self.scanner = Some(scanner.clone());
+        // The device object lives as long as the process (see BROWSER), so a
+        // session an earlier call couldn't close is still open, and a new
+        // request would fail.
+        if unsafe { scanner.hasOpenSession() } {
+            unsafe { scanner.requestCloseSession() };
+            self.state = State::ClosingStale {
+                deadline: Instant::now() + CLOSE_TIMEOUT,
+            };
+        } else {
+            self.request_open();
+        }
+    }
+
+    fn request_open(&mut self) {
+        if let Some(scanner) = self.scanner.clone() {
+            unsafe { scanner.requestOpenSession() };
+        }
+        self.state = State::Opening {
+            deadline: Instant::now() + SESSION_TIMEOUT,
+            cancelled: false,
+        };
+    }
+
+    fn choose_unit(&mut self, now: Instant) {
+        let Some(scanner) = self.scanner.clone() else {
+            return self.fail(crate::NOT_FOUND);
+        };
+        let kind = match wanted_unit(&self.options.source, &available_units(&scanner)) {
+            Ok(kind) => kind,
+            Err(e) => return self.fail(e),
+        };
+        if let Some(unit) = selected_unit(&scanner)
+            && unsafe { unit.r#type() } == kind
+        {
+            return self.start_scanning(unit, kind);
+        }
+        self.delegate.events().selected.clear();
+        unsafe { scanner.requestSelectFunctionalUnit(kind) };
+        self.state = State::Selecting {
+            deadline: now + SELECT_TIMEOUT,
+            kind,
+        };
+    }
+
+    fn start_scanning(
+        &mut self,
+        unit: Retained<ICScannerFunctionalUnit>,
+        kind: ICScannerFunctionalUnitType,
+    ) {
+        let Some(scanner) = self.scanner.clone() else {
+            return self.fail(crate::NOT_FOUND);
+        };
+        if let Err(e) = configure(
+            &self.options,
+            &unit,
+            kind == ICScannerFunctionalUnitType::DocumentFeeder,
+        ) {
+            return self.fail(e);
+        }
+        let folder = match temp_folder() {
+            Ok(folder) => folder,
+            Err(e) => return self.fail(format!("Could not create a temporary folder: {e}")),
+        };
+        unsafe {
+            scanner.setTransferMode(ICScannerTransferMode::FileBased);
+            let path = NSString::from_str(&folder.path().to_string_lossy());
+            scanner.setDownloadsDirectory(&NSURL::fileURLWithPath_isDirectory(&path, true));
+            scanner.setDocumentName(&NSString::from_str("page"));
+            scanner.setDocumentUTI(&NSString::from_str("public.png"));
+        }
+        self.folder = Some(folder);
+        {
+            let mut events = self.delegate.events();
+            events.pages.clear();
+            events.completed = None;
+            events.device_error = None;
+        }
+        self.unit = Some(unit);
+        self.last_percent = -1;
+        self.seen_files = 0;
+        self.activity.touch();
+        self.state = State::Scanning;
+        unsafe { scanner.requestScan() };
+    }
+
+    /// One poll of a running scan: progress, new pages, the end, the stops.
+    fn step_scanning(&mut self, now: Instant) {
+        let (Some(scanner), Some(unit)) = (self.scanner.clone(), self.unit.clone()) else {
+            return self.fail(crate::NOT_FOUND);
+        };
         let percent = unsafe { unit.scanProgressPercentDone() }.clamp(0.0, 100.0) as i32;
-        if percent != last_percent {
-            last_percent = percent;
-            progress(Progress::Percent(percent));
+        if percent != self.last_percent {
+            self.last_percent = percent;
+            self.emit(ScanEvent::Progress(Progress::Percent(percent)));
             // After the caller's callback, whose time isn't the scanner's.
-            activity.touch();
+            self.activity.touch();
         }
         let (files, completed, ended, gone) = {
-            let events = delegate.events();
-            // A scanner that closes the session mid-scan, as a network scanner that drops off may, sends nothing
-            // else, so the scan would otherwise wait out the whole timeout.
+            let events = self.delegate.events();
+            // A scanner that closes the session mid-scan, as a network
+            // scanner that drops off may, sends nothing else, so the scan
+            // would otherwise wait out the whole timeout.
             let closed = events.session_closed.then(|| {
                 events
                     .closed_error
@@ -942,45 +1396,46 @@ fn run_scan(
             )
         };
         let pages = files.len();
-        if pages != seen_files {
-            seen_files = pages;
-            activity.touch();
+        if pages != self.seen_files {
+            self.seen_files = pages;
+            self.activity.touch();
         }
-        while reported_pages < pages.min(MAXIMUM_PAGES) {
-            if let Err(e) = page_ready(&files[reported_pages], &mut |n| {
-                progress(Progress::PageDone(n))
-            }) {
+        while self.delivered < pages.min(MAXIMUM_PAGES) {
+            let file = files[self.delivered].clone();
+            if let Err(e) = self.deliver(&file) {
                 // A bad page ends the scan, but the scanner must be told to
                 // stop too, or a feeder keeps pulling paper through a closed
                 // session.
-                stop_scanner(delegate, scanner);
-                return Err(e);
+                self.decode_failed = true;
+                self.error.get_or_insert_with(|| e.clone());
+                return self.stop_then_fail(e);
             }
-            reported_pages += 1;
         }
         if let Some(completed) = completed {
-            return match (stop, completed) {
-                (Some((reason, _)), _) => Err(reason),
-                (None, Some(error)) => Err(error),
-                (None, None) => Ok(()),
+            return match (self.stop.take(), completed) {
+                (Some((reason, _)), _) => self.fail(reason),
+                (None, Some(error)) => self.fail(error),
+                (None, None) => self.begin_close(),
             };
         }
         if let Some(error) = ended {
-            // A cancel or timeout already under way is why the scan ended, whatever the driver says next.
-            if let Some((reason, _)) = stop {
-                return Err(reason);
+            // A cancel or timeout already under way is why the scan ended,
+            // whatever the driver says next.
+            if let Some((reason, _)) = self.stop.take() {
+                return self.fail(reason);
             }
-            // A scanner still there is told to stop, or a feeder keeps pulling paper into a folder about to go.
+            // A scanner still there is told to stop, or a feeder keeps pulling
+            // paper into a folder about to go.
             if !gone {
-                stop_scanner(delegate, scanner);
+                return self.stop_then_fail(error);
             }
-            return Err(error);
+            return self.fail(error);
         }
-        match &stop {
+        match &self.stop {
             None => {
-                let reason = if delegate.cancelled() {
+                let reason = if self.cancelled() {
                     Some(CANCELLED_MESSAGE)
-                } else if activity.expired(Instant::now()) {
+                } else if self.activity.expired(now) {
                     Some("The scan timed out.")
                 } else if pages >= MAXIMUM_PAGES {
                     Some("The scan reached the page limit.")
@@ -989,17 +1444,165 @@ fn run_scan(
                 };
                 if let Some(reason) = reason {
                     unsafe { scanner.cancelScan() };
-                    stop = Some((reason.to_string(), Instant::now()));
+                    self.stop = Some((reason.to_string(), now));
                 }
             }
             Some((reason, since)) if since.elapsed() > CANCEL_GRACE => {
-                return Err(reason.clone());
+                let reason = reason.clone();
+                self.stop = None;
+                self.fail(reason);
             }
             Some(_) => {}
         }
     }
 }
 
+impl Drop for Scan {
+    fn drop(&mut self) {
+        // However the scan is dropped (a panic in the poll, say), the
+        // delegate must not stay known to ImageCaptureCore.
+        self.detach();
+    }
+}
+
+unsafe extern "C" {
+    fn dispatch_time(when: u64, delta: i64) -> u64;
+    fn dispatch_after_f(
+        when: u64,
+        queue: *const std::ffi::c_void,
+        context: *mut std::ffi::c_void,
+        work: extern "C" fn(*mut std::ffi::c_void),
+    );
+}
+
+/// How often the main run loop looks at a running scan.
+const POLL: Duration = Duration::from_millis(50);
+
+type Shared = std::rc::Rc<RefCell<Scan>>;
+
+fn schedule_poll(scan: Shared) {
+    let context = Box::into_raw(Box::new(scan)).cast::<std::ffi::c_void>();
+    let delta = i64::try_from(POLL.as_nanos()).unwrap_or(50_000_000);
+    // SAFETY: the main queue lives for the whole process; the context is
+    // freed by `poll`, which libdispatch calls exactly once.
+    unsafe {
+        dispatch_after_f(
+            dispatch_time(0, delta),
+            &raw const _dispatch_main_q,
+            context,
+            poll,
+        )
+    };
+}
+
+extern "C" fn poll(context: *mut std::ffi::c_void) {
+    // SAFETY: the `Box<Shared>` leaked by `schedule_poll`.
+    let scan = *unsafe { Box::from_raw(context.cast::<Shared>()) };
+    // A panic must not unwind out of this C callback, which would abort the
+    // process. The scan is then dropped: its delegate is detached, and its
+    // handle is marked done.
+    let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Already borrowed means a callback re-entered the run loop (it
+        // must not); try again at the next poll.
+        match scan.try_borrow_mut() {
+            Ok(mut scan) => scan.advance(),
+            Err(_) => false,
+        }
+    }))
+    .unwrap_or(true);
+    if !finished {
+        schedule_poll(scan);
+    }
+}
+
+/// Begin a scan on the main thread, from any thread. The events are
+/// delivered from the main run loop.
+pub(crate) fn start(
+    options: ScanOptions,
+    sink: Sink,
+    slot: crate::common::busy::ScanSlot,
+) -> ScanHandle {
+    let (handle, finisher) = ScanHandle::new();
+    let flag = handle.flag();
+    let handle_for_scan = handle.clone();
+    post_to_main_thread(Box::new(move || {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let activity = Activity::new(options.timeout);
+        let delegate = Delegate::new(mtm);
+        let mut scan = Scan {
+            handle: handle_for_scan,
+            options,
+            sink,
+            sink_broken: false,
+            activity,
+            delegate,
+            browser: None,
+            scanner: None,
+            unit: None,
+            folder: None,
+            state: State::Done,
+            error: None,
+            stop: None,
+            delivered: 0,
+            last_percent: -1,
+            seen_files: 0,
+            decode_failed: false,
+            flag: None,
+            busy: None,
+            slot: Some(slot),
+            finisher: Some(finisher),
+        };
+        // Refused while a scanner search runs: they share ImageCaptureCore.
+        match Busy::start() {
+            Ok(busy) => scan.busy = Some(busy),
+            Err(e) => {
+                scan.error = Some(e.message);
+                scan.state = State::Browsing {
+                    started: Instant::now(),
+                    local_done_at: None,
+                };
+                scan.finish();
+                return;
+            }
+        }
+        scan.flag = Some(ScanFlag::adopt(flag));
+        scan.delegate.events().cancel = scan.flag.as_ref().map(|f| f.0.clone());
+        let device = scan.options.device.clone();
+        scan.browser = Some(browse_start(&scan.delegate));
+        let started = Instant::now();
+        scan.state = State::Browsing {
+            started,
+            local_done_at: None,
+        };
+        let _ = device;
+        let shared: Shared = std::rc::Rc::new(RefCell::new(scan));
+        // A first look now, so a refusal or a cancel does not wait a poll.
+        let finished = shared.borrow_mut().advance();
+        if !finished {
+            schedule_poll(shared);
+        }
+    }));
+    handle
+}
+
+pub(crate) fn on_main_thread() -> bool {
+    MainThreadMarker::new().is_some()
+}
+
+/// Run the main run loop until `done` says so. For a caller on the main
+/// thread that must wait ([`ScanHandle::wait`], the blocking [`scan`]).
+pub(crate) fn pump_until(mut done: impl FnMut() -> bool) {
+    while !done() {
+        run_briefly();
+    }
+}
+
+/// The blocking scan: [`start`], with the events handed to the caller's
+/// closures on the calling thread while it runs the main run loop. Must be
+/// called from the main thread (a program with a run loop of its own uses
+/// `start_scan` instead, from any thread).
 pub fn scan(
     options: &ScanOptions,
     mut progress: impl FnMut(Progress),
@@ -1010,92 +1613,47 @@ pub fn scan(
         delivered: 0,
         error: Some(ScanError::new(message)),
     };
-    let mtm = match main_thread() {
-        Ok(mtm) => mtm,
-        Err(e) => return fail(e.message),
-    };
-    let _busy = match Busy::start() {
-        Ok(busy) => busy,
-        Err(e) => return fail(e.message),
-    };
-    // A fresh flag for this scan, so an earlier cancel cannot reach it.
-    let flag = ScanFlag::begin();
-    let _app_events = AppEvents::start(options.app_events);
-    let activity = Activity::new(options.timeout);
-    let delegate = Delegate::new(mtm);
-    delegate.events().cancel = Some(flag.0.clone());
-    let browser = browse(&delegate, Some(&options.device));
-    let scanner = delegate
-        .events()
-        .devices
-        .iter()
-        .find(|d| device_id(d) == options.device)
-        .cloned();
-    let detach = Detach {
-        browser: &browser,
-        scanners: scanner.as_slice(),
-    };
-    if delegate.cancelled() {
-        return fail(CANCELLED_MESSAGE.into());
+    if let Err(e) = main_thread() {
+        return fail(e.message);
     }
-    let Some(scanner) = scanner.as_ref() else {
-        return fail(crate::NOT_FOUND.into());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let handle = match crate::start_scan(options, move |_, event| {
+        let _ = sender.send(event);
+    }) {
+        Ok(handle) => handle,
+        Err(e) => return fail(e.message),
     };
-    let folder = match temp_folder() {
-        Ok(folder) => folder,
-        Err(e) => return fail(format!("Could not create a temporary folder: {e}")),
-    };
-    // Each page is decoded as soon as its file arrives, so `on_page` sees it
-    // while a feeder is still running.
-    let mut pages = Pages::new(on_page).with_activity(activity.clone());
-    let decode_failed = Cell::new(false);
-    let decode_into =
-        |file: &Path, pages: &mut Pages<'_>, done: &mut dyn FnMut(usize)| -> Result<(), String> {
-            decode_page(folder.path(), file)
-                .map(|page| output::normalize(page, options.color))
-                .and_then(|page| pages.accept(page, done))
-                .inspect_err(|_| decode_failed.set(true))
-        };
-    let result = open_session(&delegate, scanner).and_then(|()| {
-        run_scan(
-            &delegate,
-            scanner,
-            options,
-            folder.path(),
-            &activity,
-            &mut progress,
-            |file, done| decode_into(file, &mut pages, done),
-        )
-    });
-    close_session(&delegate, scanner);
-    drop(detach);
-    // Decode any page that arrived after the last check, in order, even after
-    // an error, unless a page already failed to decode.
-    let files = delegate.events().pages.clone();
-    let mut error = result.err();
-    if !decode_failed.get() {
-        let decoded = pages.count();
-        for file in files.iter().take(MAXIMUM_PAGES).skip(decoded) {
-            if let Err(e) = decode_into(file, &mut pages, &mut |n| progress(Progress::PageDone(n)))
-            {
-                error.get_or_insert(e);
-                break;
+    // While the caller waits, an app that asked for it keeps its own events
+    // flowing (it has no run loop of its own to do so: this call is in it).
+    let _app_events = AppEvents::start(options.app_events);
+    let mut pages = Pages::new(on_page);
+    let mut too_big = None;
+    let mut ended = None;
+    while ended.is_none() {
+        while let Ok(event) = receiver.try_recv() {
+            match event {
+                ScanEvent::Progress(event) => progress(event),
+                ScanEvent::Page { image, .. } if too_big.is_none() => {
+                    if let Err(e) = pages.accept(image, |_| {}) {
+                        too_big = Some(e);
+                        handle.cancel();
+                    }
+                }
+                ScanEvent::Done(outcome) => ended = Some(outcome),
+                _ => {}
             }
         }
+        if ended.is_none() {
+            run_briefly();
+        }
     }
-    // Delete the scanned files now rather than at the end of the function.
-    if let Err(e) = folder.close() {
-        crate::debug(&format!("could not delete the temporary folder: {e}"));
+    let mut outcome = ended.unwrap_or_default();
+    if let Some(message) = too_big {
+        outcome.error = Some(ScanError::new(message));
     }
-    if error.is_none() && pages.count() == 0 {
-        error = Some("The scanner returned no pages.".into());
-    }
-    let delivered = pages.delivered();
-    ScanOutcome {
-        pages: pages.into_kept(),
-        delivered,
-        error: error.map(ScanError::new),
-    }
+    outcome.delivered = pages.delivered();
+    outcome.pages = pages.into_kept();
+    outcome
 }
 
 #[cfg(test)]

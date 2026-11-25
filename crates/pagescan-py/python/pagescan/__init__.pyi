@@ -64,6 +64,47 @@ class Progress:
     value: Optional[int]
     """The percent (0-100) or the 1-based page number; None for "receiving"."""
 
+class ScanHandle:
+    """A scan started with ``start_scan``. Usable from any thread.
+
+    Dropping it does not stop the scan.
+    """
+
+    def cancel(self) -> None:
+        """Stop this scan, and only this scan. Does not block; does nothing
+        once the scan has ended. The scan then ends with a ``done`` event whose
+        ``error.code`` is ``"cancelled"``."""
+    @property
+    def done(self) -> bool:
+        """True once the scan has ended and its ``done`` event was handled."""
+    def wait(self, timeout: Optional[float] = None) -> bool:
+        """Wait for the scan to end, for at most ``timeout`` seconds (forever
+        if None). Returns whether it ended. Releases the GIL; Ctrl-C raises
+        KeyboardInterrupt. Never call it from ``on_event`` or a GUI thread."""
+
+class ScanEvent:
+    """An event of a scan started with ``start_scan``."""
+
+    kind: Literal["progress", "page", "done", "unknown"]
+    scan: ScanHandle
+    """The scan this event belongs to (``scan.cancel()`` stops it)."""
+    progress: Optional[Progress]
+    """For "progress"."""
+    number: Optional[int]
+    """For "page": the 1-based page number. For "done": pages delivered."""
+    page: Optional[Page]
+    """For "page"."""
+    error: Optional[ScanError]
+    """For "done": None when the scan completed; otherwise a ScanError (not
+    raised), with ``code == "cancelled"`` when the scan was stopped on purpose,
+    which is not a failure to report."""
+    @property
+    def ok(self) -> bool:
+        """For "done": the scan completed."""
+    @property
+    def cancelled(self) -> bool:
+        """For "done": the scan was stopped on purpose."""
+
 class ScanResult:
     pages: list[Page]
     delivered: int
@@ -109,8 +150,34 @@ def scan(
     ``code == "cancelled"``.
     """
 
+def start_scan(
+    device: str,
+    on_event: Callable[[ScanEvent], object],
+    *,
+    source: str = "auto",
+    dpi: int = 300,
+    color: Literal["color", "gray"] = "color",
+    duplex: bool = False,
+    timeout: float = 900.0,
+) -> ScanHandle:
+    """Start a scan and return its handle at once; ``on_event`` gets events.
+
+    Events come one at a time, in order: ``progress`` and ``page`` events, then
+    exactly one ``done``. The pages are delivered, not kept. The callback runs
+    with the GIL held, on a thread the library starts (Windows, Linux) or on
+    the main thread from its run loop (macOS: the run loop must be running, as
+    any GUI toolkit's is). Keep it short, hand work to your UI the way your
+    toolkit does, and never block in it. An exception from it is reported
+    through ``sys.unraisablehook`` and stops the scan.
+
+    Only one scan runs at a time: a second ``start_scan`` raises ScanError at
+    once. Failures that come later (unknown device, scanner not answering)
+    arrive in the ``done`` event. The other arguments are those of ``scan()``.
+    """
+
 def cancel() -> None:
-    """Ask a running scan to stop; finished pages are kept. Any thread."""
+    """Ask the running scan to stop; finished pages are kept. Any thread.
+    Prefer ``ScanHandle.cancel()`` for a scan from ``start_scan``."""
 
 def stuck_driver_threads() -> int: ...
 def save(

@@ -6,6 +6,7 @@ sheets. Without that, only the checks that need no scanner run.
 """
 
 import os
+import sys
 import threading
 
 import pytest
@@ -182,3 +183,136 @@ def test_sane_missing_is_its_own_exception():
         pagescan.list_scanners()
     assert info.value.code == "sane_missing"
     assert isinstance(info.value, pagescan.ScanError)
+
+
+class Collector:
+    """Gathers a scan's events, from whatever thread they come on."""
+
+    def __init__(self, on_page=None):
+        self.events = []
+        self.threads = set()
+        self.on_page = on_page
+        self.finished = threading.Event()
+
+    def __call__(self, event):
+        self.threads.add(threading.get_ident())
+        self.events.append(event)
+        if event.kind == "page" and self.on_page:
+            self.on_page(event)
+        if event.kind == "done":
+            self.finished.set()
+
+    @property
+    def pages(self):
+        return [e.number for e in self.events if e.kind == "page"]
+
+    @property
+    def done(self):
+        done = [e for e in self.events if e.kind == "done"]
+        assert len(done) == 1 and self.events[-1] is done[0]
+        return done[0]
+
+
+FEEDER = dict(source="feeder", dpi=75, color="gray")
+
+
+@needs_sane
+def test_start_scan_delivers_events_in_order_and_one_done():
+    got = Collector()
+    handle = pagescan.start_scan("test:0", got, **FEEDER)
+    assert isinstance(handle, pagescan.ScanHandle)
+    assert handle.wait(30) and handle.done
+    assert got.pages == list(range(1, 11))
+    assert {e.kind for e in got.events} <= {"progress", "page", "done"}
+    assert any(e.kind == "progress" and e.progress.kind == "page_done" for e in got.events)
+    done = got.done
+    assert done.ok and done.error is None and done.number == 10
+    page = next(e.page for e in got.events if e.kind == "page")
+    assert page.mode == "L" and page.to_png().startswith(b"\x89PNG")
+    # The callback did not run on this thread (Linux and Windows).
+    assert threading.get_ident() not in got.threads
+
+
+@needs_sane
+def test_start_scan_cancel_mid_scan_through_the_handle():
+    def cancel_at_three(event):
+        if event.number == 3:
+            event.scan.cancel()
+
+    got = Collector(cancel_at_three)
+    handle = pagescan.start_scan("test:0", got, **FEEDER)
+    assert handle.wait(30)
+    done = got.done
+    assert done.cancelled and not done.ok
+    assert isinstance(done.error, pagescan.ScanError) and done.error.code == "cancelled"
+    assert 3 <= done.number < 10 and done.number == len(got.pages)
+
+
+@needs_sane
+def test_two_scans_the_second_is_refused_and_cancel_hits_only_the_first():
+    release = threading.Event()
+    in_first = threading.Event()
+
+    def hold(event):
+        in_first.set()
+        release.wait(10)
+
+    first = Collector(hold)
+    handle = pagescan.start_scan("test:0", first, **FEEDER)
+    assert in_first.wait(10)
+    with pytest.raises(pagescan.ScanError, match="already running"):
+        pagescan.start_scan("test:0", Collector(), source="flatbed", dpi=75)
+    with pytest.raises(pagescan.ScanError, match="already running"):
+        pagescan.scan("test:0", source="flatbed", dpi=75)
+    assert not handle.done
+    handle.cancel()
+    release.set()
+    assert handle.wait(30)
+    assert first.done.cancelled
+    # The old handle cannot touch the next scan.
+    second = Collector()
+    other = pagescan.start_scan("test:0", second, source="flatbed", dpi=75)
+    handle.cancel()
+    assert other.wait(30)
+    assert second.done.ok and second.pages == [1]
+
+
+@needs_sane
+def test_a_callback_exception_is_reported_and_stops_the_scan(monkeypatch):
+    reported = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda u: reported.append(u.exc_value))
+
+    def boom(event):
+        raise RuntimeError("callback bug")
+
+    got = Collector(boom)
+    handle = pagescan.start_scan("test:0", got, **FEEDER)
+    assert handle.wait(30)
+    assert got.done.cancelled
+    assert reported and all(isinstance(e, RuntimeError) for e in reported)
+    # Not left busy.
+    again = Collector()
+    assert pagescan.start_scan("test:0", again, source="flatbed", dpi=75).wait(30)
+    assert again.done.ok
+
+
+@needs_sane
+def test_start_scan_releases_the_gil_for_the_callbacks():
+    """The caller's thread keeps running while events are delivered."""
+    got = Collector()
+    handle = pagescan.start_scan("test:0", got, source="feeder", dpi=300, color="color")
+    ticks = 0
+    while not handle.done and ticks < 100000:
+        ticks += 1
+        threading.Event().wait(0.001)
+    assert got.finished.wait(30)
+    assert ticks > 5
+
+
+def test_start_scan_checks_its_arguments():
+    with pytest.raises(TypeError):
+        pagescan.start_scan("x", 5)
+    with pytest.raises(ValueError):
+        pagescan.start_scan("x", print, color="purple")
+    with pytest.raises(pagescan.ScanError, match="DPI"):
+        pagescan.start_scan("x", print, dpi=10)

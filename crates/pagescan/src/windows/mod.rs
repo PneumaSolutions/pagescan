@@ -46,9 +46,14 @@ static CURRENT: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 
 /// A new scan's stop flag, which [`cancel`] now reaches. Earlier scans'
 /// flags are left as they are.
+fn adopt_scan(flag: &Arc<AtomicBool>) {
+    *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(flag.clone());
+}
+
+#[cfg(test)]
 fn begin_scan() -> Arc<AtomicBool> {
     let flag = Arc::new(AtomicBool::new(false));
-    *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(flag.clone());
+    adopt_scan(&flag);
     flag
 }
 
@@ -770,22 +775,13 @@ pub(crate) fn configure_image(storage: &IWiaPropertyStorage, options: &ScanOptio
 
 pub fn scan(
     options: &ScanOptions,
+    stop: Arc<AtomicBool>,
     mut progress: impl FnMut(Progress),
     on_page: Option<OnPage<'_>>,
 ) -> ScanOutcome {
-    let _slot = match crate::common::busy::ScanSlot::claim() {
-        Ok(slot) => slot,
-        Err(error) => {
-            return ScanOutcome {
-                pages: vec![],
-                delivered: 0,
-                error: Some(error),
-            };
-        }
-    };
     let activity = Activity::new(options.timeout);
     let mut delivery = Pages::new(on_page).with_activity(activity.clone());
-    let stop = begin_scan();
+    adopt_scan(&stop);
     let (sender, receiver) = mpsc::channel();
     let state = Arc::new(Mutex::new(CaptureState {
         pages: vec![],

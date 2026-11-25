@@ -85,8 +85,28 @@ typedef enum PagescanProgressKind {
   PAGESCAN_PROGRESS_KIND_UNKNOWN = 3,
 } PagescanProgressKind;
 
+// What an event reports. See [`PagescanEventCallback`].
+typedef enum PagescanEventKind {
+  // Progress: [`pagescan_event_progress_kind`] and
+  // [`pagescan_event_progress_value`].
+  PAGESCAN_EVENT_KIND_PROGRESS = 0,
+  // A finished page: [`pagescan_event_page_number`] and
+  // [`pagescan_event_page`].
+  PAGESCAN_EVENT_KIND_PAGE = 1,
+  // The scan ended; the last event, delivered once:
+  // [`pagescan_event_status`], [`pagescan_event_message`] and
+  // [`pagescan_event_delivered`].
+  PAGESCAN_EVENT_KIND_DONE = 2,
+  // A kind added in a later version. Ignore it.
+  PAGESCAN_EVENT_KIND_UNKNOWN = 3,
+} PagescanEventKind;
+
 // The scanners found by [`pagescan_list_scanners`]. Opaque.
 typedef struct PagescanDevices PagescanDevices;
+
+// One event of a scan. Opaque, and valid only inside the callback it was
+// passed to: copy what is needed.
+typedef struct PagescanEvent PagescanEvent;
 
 // Scan settings. Opaque.
 typedef struct PagescanOptions PagescanOptions;
@@ -96,6 +116,10 @@ typedef struct PagescanPage PagescanPage;
 
 // What a scan produced. Opaque.
 typedef struct PagescanResult PagescanResult;
+
+// A scan started with [`pagescan_start_scan`]. Opaque. Free it with
+// [`pagescan_scan_free`]; freeing it does not stop the scan.
+typedef struct PagescanScan PagescanScan;
 
 // Called for each progress event while a scan runs. Return 0 to go on, or
 // nonzero to cancel the scan.
@@ -110,6 +134,20 @@ typedef int32_t (*PagescanProgressCallback)(enum PagescanProgressKind kind,
 typedef int32_t (*PagescanPageCallback)(size_t number,
                                         const struct PagescanPage *page,
                                         void *user_data);
+
+// Called for each event of a scan started with [`pagescan_start_scan`].
+//
+// Where it runs: Windows and Linux, on a thread the library starts for the
+// scan; macOS, on the main thread, from its run loop (which must be
+// running). Never assume it is the thread that called
+// [`pagescan_start_scan`], and note it may run before that call returns. The
+// events of one scan arrive one at a time, in order, and the last is always
+// `PAGESCAN_EVENT_DONE`, delivered exactly once. Return quickly. It must not
+// unwind (C++ exceptions, `longjmp`), and must not call
+// [`pagescan_scan_wait`] or [`pagescan_scan_free`] on its own scan. It may
+// call [`pagescan_scan_cancel`] (on [`pagescan_event_scan`]), and, once it has
+// seen `PAGESCAN_EVENT_DONE`, start the next scan.
+typedef void (*PagescanEventCallback)(const struct PagescanEvent *event, void *user_data);
 
 #ifdef __cplusplus
 extern "C" {
@@ -287,6 +325,85 @@ enum PagescanStatus pagescan_scan(const struct PagescanOptions *options,
                                   PagescanPageCallback on_page,
                                   void *user_data,
                                   struct PagescanResult **out_result);
+
+// Start a scan and return at once; the scan's events go to `on_event`.
+//
+// `on_event` is required, and so is `out_scan`. `options` is read once and
+// may be freed after the call returns. On `PAGESCAN_STATUS_OK`, `*out_scan`
+// is a handle to free with [`pagescan_scan_free`]. The pages arrive as
+// `PAGESCAN_EVENT_PAGE` events and are not kept. `user_data` must stay valid
+// until the `PAGESCAN_EVENT_DONE` callback has returned.
+//
+// Only one scan runs at a time, on every platform: while one does, this
+// fails at once with `PAGESCAN_STATUS_ERROR`, and no callback is made. Other
+// failures (an unknown device, a scanner that does not answer) arrive in the
+// `PAGESCAN_EVENT_DONE` event.
+//
+// Threads: unlike [`pagescan_scan`], this does not block, so it may be called
+// from a UI thread, and on macOS from any thread (the scan itself runs from
+// the main thread's run loop, which an AppKit app already runs).
+enum PagescanStatus pagescan_start_scan(const struct PagescanOptions *options,
+                                        PagescanEventCallback on_event,
+                                        void *user_data,
+                                        struct PagescanScan **out_scan);
+
+// Stop a scan. Does not block; safe from any thread, including the scan's
+// own callback; does nothing once the scan has ended. The scan ends with a
+// `PAGESCAN_EVENT_DONE` event whose status is `PAGESCAN_STATUS_CANCELLED`.
+// It reaches only this scan.
+void pagescan_scan_cancel(const struct PagescanScan *scan);
+
+// Whether the scan has ended and its `PAGESCAN_EVENT_DONE` callback has
+// returned. False for NULL.
+bool pagescan_scan_is_done(const struct PagescanScan *scan);
+
+// Block until the scan has ended and its `PAGESCAN_EVENT_DONE` callback has
+// returned. Never call it from the scan's own callback. On macOS it runs the
+// main run loop while it waits when called on the main thread (otherwise the
+// scan could never finish), which blocks the app's own event handling: a GUI
+// app waits on a worker thread, or uses the Done event instead.
+void pagescan_scan_wait(const struct PagescanScan *scan);
+
+// Release a scan handle. NULL is fine. This does not stop the scan: it runs
+// to its end and calls back as usual, so keep `user_data` valid until the
+// Done event, or cancel first. Never free a handle from its own callback.
+void pagescan_scan_free(struct PagescanScan *scan);
+
+// What kind of event this is. `PAGESCAN_EVENT_UNKNOWN` for NULL.
+enum PagescanEventKind pagescan_event_kind(const struct PagescanEvent *event);
+
+// The scan this event belongs to, for [`pagescan_scan_cancel`] from inside
+// the callback. Borrowed: valid only during the callback, and not to be
+// freed. NULL for NULL.
+const struct PagescanScan *pagescan_event_scan(const struct PagescanEvent *event);
+
+// For a progress event: what it reports (`PAGESCAN_PROGRESS_KIND_...`).
+// Other events give `PAGESCAN_PROGRESS_KIND_UNKNOWN`.
+enum PagescanProgressKind pagescan_event_progress_kind(const struct PagescanEvent *event);
+
+// For a progress event: its value (see [`PagescanProgressKind`]). 0 otherwise.
+int32_t pagescan_event_progress_value(const struct PagescanEvent *event);
+
+// For a page event: the page's 1-based position. 0 otherwise.
+size_t pagescan_event_page_number(const struct PagescanEvent *event);
+
+// For a page event: the page. Borrowed: valid only during the callback, and
+// not to be freed; keep it with [`pagescan_page_clone`]. NULL otherwise.
+const struct PagescanPage *pagescan_event_page(const struct PagescanEvent *event);
+
+// For a done event: how the scan ended. `PAGESCAN_STATUS_OK` for one that
+// completed, `PAGESCAN_STATUS_CANCELLED` for one that was stopped (not a
+// failure), otherwise the error. `PAGESCAN_STATUS_INVALID_ARGUMENT` for any
+// other event.
+enum PagescanStatus pagescan_event_status(const struct PagescanEvent *event);
+
+// For a done event: the error message, or "" when the scan completed.
+// Borrowed: valid only during the callback. Never NULL.
+const char *pagescan_event_message(const struct PagescanEvent *event);
+
+// For a done event: how many pages the scan delivered, which is also how many
+// a cancelled or failed scan produced. 0 otherwise.
+size_t pagescan_event_delivered(const struct PagescanEvent *event);
 
 // Ask a running scan to stop. The pages finished so far are kept. Does not
 // block; safe from any thread, including a callback.

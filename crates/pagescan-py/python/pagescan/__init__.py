@@ -1,19 +1,20 @@
 """Scan pages from flatbed and document-feeder scanners.
 
-Every blocking call releases the GIL, but it still blocks the calling thread,
-so never make one from a UI thread. Which thread to use depends on the
-platform:
+For a GUI app, use ``start_scan(device, on_event)``. It returns at once,
+never blocks a UI thread, and reports progress, pages and the end of the scan
+as events, from a thread of the library's own (Windows, Linux) or from the
+main thread's run loop (macOS, where your toolkit's loop is already running).
+``handle.cancel()`` stops that scan, and only that scan.
 
-* Windows and Linux: call ``scan()`` and ``list_scanners()`` from a worker
-  thread.
-* macOS: ``scan()`` must START on the main thread (a call from another
-  thread is refused with a ScanError). The GIL is released while it waits, so
-  toolkit event handlers can run; pass ``app_events=True`` in a GUI app. Only
-  ``list_scanners()`` may be called from a worker thread there, and the main
-  thread must be running its run loop.
+``scan()`` and ``list_scanners()`` block the calling thread (and release the
+GIL), so never make them from a UI thread. ``scan()`` is for scripts: on
+Windows and Linux call it from any non-UI thread; on macOS it must be called
+from the main thread (pass ``app_events=True`` in a GUI app that does that).
+``list_scanners()`` may be called from a worker thread everywhere (on macOS
+the main thread must be running its run loop).
 
 Only one scan runs at a time on every platform; a second is refused with a
-ScanError. ``cancel()`` may be called from any thread.
+ScanError. A scan that was stopped on purpose ends with ``code == "cancelled"``.
 """
 
 from pagescan._native import (
@@ -23,6 +24,8 @@ from pagescan._native import (
     Progress,
     SaneMissingError,
     ScanError,
+    ScanEvent,
+    ScanHandle,
     ScanResult,
     Source,
     __version__,
@@ -30,6 +33,7 @@ from pagescan._native import (
     list_scanners,
     save,
     scan,
+    start_scan,
     stuck_driver_threads,
 )
 
@@ -40,6 +44,8 @@ __all__ = [
     "Progress",
     "SaneMissingError",
     "ScanError",
+    "ScanEvent",
+    "ScanHandle",
     "ScanResult",
     "Source",
     "__version__",
@@ -47,5 +53,6 @@ __all__ = [
     "list_scanners",
     "save",
     "scan",
+    "start_scan",
     "stuck_driver_threads",
 ]

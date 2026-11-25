@@ -159,13 +159,28 @@ fn guard_status(body: impl FnOnce() -> PagescanStatus) -> PagescanStatus {
     guard(PagescanStatus::Panic, body)
 }
 
-fn scan_failure(error: &core::ScanError) -> PagescanStatus {
-    let status = match error.kind {
+fn status_of(error: &core::ScanError) -> PagescanStatus {
+    match error.kind {
         core::ErrorKind::SaneMissing => PagescanStatus::SaneMissing,
         core::ErrorKind::Cancelled => PagescanStatus::Cancelled,
         _ => PagescanStatus::Error,
-    };
-    fail(status, &error.message)
+    }
+}
+
+fn scan_failure(error: &core::ScanError) -> PagescanStatus {
+    fail(status_of(error), &error.message)
+}
+
+fn progress_parts(event: core::Progress) -> (PagescanProgressKind, i32) {
+    match event {
+        core::Progress::Percent(p) => (PagescanProgressKind::Percent, p),
+        core::Progress::PageDone(n) => (
+            PagescanProgressKind::PageDone,
+            i32::try_from(n).unwrap_or(i32::MAX),
+        ),
+        core::Progress::Receiving => (PagescanProgressKind::Receiving, 0),
+        _ => (PagescanProgressKind::Unknown, 0),
+    }
 }
 
 /// Borrow a NUL-terminated UTF-8 string from the caller.
@@ -922,15 +937,7 @@ pub unsafe extern "C" fn pagescan_scan(
 
         let progress = |event: core::Progress| {
             let Some(callback) = on_progress else { return };
-            let (kind, value) = match event {
-                core::Progress::Percent(p) => (PagescanProgressKind::Percent, p),
-                core::Progress::PageDone(n) => (
-                    PagescanProgressKind::PageDone,
-                    i32::try_from(n).unwrap_or(i32::MAX),
-                ),
-                core::Progress::Receiving => (PagescanProgressKind::Receiving, 0),
-                _ => (PagescanProgressKind::Unknown, 0),
-            };
+            let (kind, value) = progress_parts(event);
             // SAFETY: the caller's function pointer, called on this thread
             // with the caller's own pointer, as documented.
             if unsafe { callback(kind, value, user_data) } != 0 {
@@ -972,6 +979,321 @@ pub unsafe extern "C" fn pagescan_scan(
             unsafe { *out_result = Box::into_raw(result) };
         }
         status
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Event-driven scans
+
+/// What an event reports. See [`PagescanEventCallback`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PagescanEventKind {
+    /// Progress: [`pagescan_event_progress_kind`] and
+    /// [`pagescan_event_progress_value`].
+    Progress = 0,
+    /// A finished page: [`pagescan_event_page_number`] and
+    /// [`pagescan_event_page`].
+    Page = 1,
+    /// The scan ended; the last event, delivered once:
+    /// [`pagescan_event_status`], [`pagescan_event_message`] and
+    /// [`pagescan_event_delivered`].
+    Done = 2,
+    /// A kind added in a later version. Ignore it.
+    Unknown = 3,
+}
+
+/// A scan started with [`pagescan_start_scan`]. Opaque. Free it with
+/// [`pagescan_scan_free`]; freeing it does not stop the scan.
+pub struct PagescanScan {
+    handle: core::ScanHandle,
+}
+
+/// One event of a scan. Opaque, and valid only inside the callback it was
+/// passed to: copy what is needed.
+pub struct PagescanEvent {
+    scan: PagescanScan,
+    body: EventBody,
+}
+
+enum EventBody {
+    Progress(core::Progress),
+    Page {
+        number: usize,
+        page: PagescanPage,
+    },
+    Done {
+        status: PagescanStatus,
+        message: CString,
+        delivered: usize,
+    },
+    Unknown,
+}
+
+/// Called for each event of a scan started with [`pagescan_start_scan`].
+///
+/// Where it runs: Windows and Linux, on a thread the library starts for the
+/// scan; macOS, on the main thread, from its run loop (which must be
+/// running). Never assume it is the thread that called
+/// [`pagescan_start_scan`], and note it may run before that call returns. The
+/// events of one scan arrive one at a time, in order, and the last is always
+/// `PAGESCAN_EVENT_DONE`, delivered exactly once. Return quickly. It must not
+/// unwind (C++ exceptions, `longjmp`), and must not call
+/// [`pagescan_scan_wait`] or [`pagescan_scan_free`] on its own scan. It may
+/// call [`pagescan_scan_cancel`] (on [`pagescan_event_scan`]), and, once it has
+/// seen `PAGESCAN_EVENT_DONE`, start the next scan.
+pub type PagescanEventCallback =
+    Option<unsafe extern "C" fn(event: *const PagescanEvent, user_data: *mut c_void)>;
+
+/// A `user_data` pointer, which the caller promises is usable from the
+/// callback's thread.
+struct SendPointer(*mut c_void);
+// SAFETY: the C contract says `user_data` may be used from the callback's
+// thread, and until the Done callback returns.
+unsafe impl Send for SendPointer {}
+
+fn event<'a>(event: *const PagescanEvent) -> Option<&'a PagescanEvent> {
+    // SAFETY: a pointer the callback was given, or NULL, by contract.
+    unsafe { event.as_ref() }
+}
+
+/// Start a scan and return at once; the scan's events go to `on_event`.
+///
+/// `on_event` is required, and so is `out_scan`. `options` is read once and
+/// may be freed after the call returns. On `PAGESCAN_STATUS_OK`, `*out_scan`
+/// is a handle to free with [`pagescan_scan_free`]. The pages arrive as
+/// `PAGESCAN_EVENT_PAGE` events and are not kept. `user_data` must stay valid
+/// until the `PAGESCAN_EVENT_DONE` callback has returned.
+///
+/// Only one scan runs at a time, on every platform: while one does, this
+/// fails at once with `PAGESCAN_STATUS_ERROR`, and no callback is made. Other
+/// failures (an unknown device, a scanner that does not answer) arrive in the
+/// `PAGESCAN_EVENT_DONE` event.
+///
+/// Threads: unlike [`pagescan_scan`], this does not block, so it may be called
+/// from a UI thread, and on macOS from any thread (the scan itself runs from
+/// the main thread's run loop, which an AppKit app already runs).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_start_scan(
+    options: *const PagescanOptions,
+    on_event: PagescanEventCallback,
+    user_data: *mut c_void,
+    out_scan: *mut *mut PagescanScan,
+) -> PagescanStatus {
+    guard_status(|| {
+        if out_scan.is_null() {
+            return fail(PagescanStatus::InvalidArgument, "out_scan is NULL.");
+        }
+        // SAFETY: writable, checked above.
+        unsafe { *out_scan = ptr::null_mut() };
+        let Some(callback) = on_event else {
+            return fail(PagescanStatus::InvalidArgument, "on_event is NULL.");
+        };
+        // SAFETY: a live handle or NULL, by contract.
+        let Some(options) = (unsafe { options.as_ref() }) else {
+            return fail(PagescanStatus::InvalidArgument, "options is NULL.");
+        };
+        let user_data = SendPointer(user_data);
+        let started = core::start_scan(&options.options, move |handle, event| {
+            let user_data = &user_data;
+            let body = match event {
+                core::ScanEvent::Progress(p) => EventBody::Progress(p),
+                core::ScanEvent::Page { number, image } => EventBody::Page {
+                    number,
+                    page: PagescanPage {
+                        image,
+                        borrowed: true,
+                    },
+                },
+                core::ScanEvent::Done(outcome) => {
+                    let (status, message) = match &outcome.error {
+                        None => (PagescanStatus::Ok, String::new()),
+                        Some(e) => (status_of(e), e.message.clone()),
+                    };
+                    EventBody::Done {
+                        status,
+                        message: c_string(&message),
+                        delivered: outcome.delivered,
+                    }
+                }
+                _ => EventBody::Unknown,
+            };
+            let event = PagescanEvent {
+                scan: PagescanScan {
+                    handle: handle.clone(),
+                },
+                body,
+            };
+            // A panic in here is caught by the guard: the scan goes on.
+            guard((), || {
+                // SAFETY: the caller's function pointer, called with the
+                // caller's own pointer, as documented.
+                unsafe { callback(&raw const event, user_data.0) };
+            });
+        });
+        match started {
+            Ok(handle) => {
+                // SAFETY: writable, checked above.
+                unsafe { *out_scan = Box::into_raw(Box::new(PagescanScan { handle })) };
+                PagescanStatus::Ok
+            }
+            Err(e) => scan_failure(&e),
+        }
+    })
+}
+
+fn scan_of<'a>(scan: *const PagescanScan) -> Option<&'a PagescanScan> {
+    // SAFETY: a live handle or NULL, by contract.
+    unsafe { scan.as_ref() }
+}
+
+/// Stop a scan. Does not block; safe from any thread, including the scan's
+/// own callback; does nothing once the scan has ended. The scan ends with a
+/// `PAGESCAN_EVENT_DONE` event whose status is `PAGESCAN_STATUS_CANCELLED`.
+/// It reaches only this scan.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_scan_cancel(scan: *const PagescanScan) {
+    guard((), || {
+        if let Some(scan) = scan_of(scan) {
+            scan.handle.cancel();
+        }
+    });
+}
+
+/// Whether the scan has ended and its `PAGESCAN_EVENT_DONE` callback has
+/// returned. False for NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_scan_is_done(scan: *const PagescanScan) -> bool {
+    guard(false, || scan_of(scan).is_some_and(|s| s.handle.is_done()))
+}
+
+/// Block until the scan has ended and its `PAGESCAN_EVENT_DONE` callback has
+/// returned. Never call it from the scan's own callback. On macOS it runs the
+/// main run loop while it waits when called on the main thread (otherwise the
+/// scan could never finish), which blocks the app's own event handling: a GUI
+/// app waits on a worker thread, or uses the Done event instead.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_scan_wait(scan: *const PagescanScan) {
+    guard((), || {
+        if let Some(scan) = scan_of(scan) {
+            scan.handle.wait();
+        }
+    });
+}
+
+/// Release a scan handle. NULL is fine. This does not stop the scan: it runs
+/// to its end and calls back as usual, so keep `user_data` valid until the
+/// Done event, or cancel first. Never free a handle from its own callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_scan_free(scan: *mut PagescanScan) {
+    guard((), || {
+        if !scan.is_null() {
+            // SAFETY: made by `pagescan_start_scan` with Box::into_raw, freed once.
+            drop(unsafe { Box::from_raw(scan) });
+        }
+    });
+}
+
+/// What kind of event this is. `PAGESCAN_EVENT_UNKNOWN` for NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_event_kind(event: *const PagescanEvent) -> PagescanEventKind {
+    guard(PagescanEventKind::Unknown, || {
+        match event_of(event).map(|e| &e.body) {
+            Some(EventBody::Progress(_)) => PagescanEventKind::Progress,
+            Some(EventBody::Page { .. }) => PagescanEventKind::Page,
+            Some(EventBody::Done { .. }) => PagescanEventKind::Done,
+            _ => PagescanEventKind::Unknown,
+        }
+    })
+}
+
+fn event_of<'a>(e: *const PagescanEvent) -> Option<&'a PagescanEvent> {
+    event(e)
+}
+
+/// The scan this event belongs to, for [`pagescan_scan_cancel`] from inside
+/// the callback. Borrowed: valid only during the callback, and not to be
+/// freed. NULL for NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_event_scan(event: *const PagescanEvent) -> *const PagescanScan {
+    guard(ptr::null(), || {
+        event_of(event).map_or(ptr::null(), |e| ptr::from_ref(&e.scan))
+    })
+}
+
+/// For a progress event: what it reports (`PAGESCAN_PROGRESS_KIND_...`).
+/// Other events give `PAGESCAN_PROGRESS_KIND_UNKNOWN`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_event_progress_kind(
+    event: *const PagescanEvent,
+) -> PagescanProgressKind {
+    guard(PagescanProgressKind::Unknown, || {
+        match event_of(event).map(|e| &e.body) {
+            Some(EventBody::Progress(p)) => progress_parts(*p).0,
+            _ => PagescanProgressKind::Unknown,
+        }
+    })
+}
+
+/// For a progress event: its value (see [`PagescanProgressKind`]). 0 otherwise.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_event_progress_value(event: *const PagescanEvent) -> i32 {
+    guard(0, || match event_of(event).map(|e| &e.body) {
+        Some(EventBody::Progress(p)) => progress_parts(*p).1,
+        _ => 0,
+    })
+}
+
+/// For a page event: the page's 1-based position. 0 otherwise.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_event_page_number(event: *const PagescanEvent) -> usize {
+    guard(0, || match event_of(event).map(|e| &e.body) {
+        Some(EventBody::Page { number, .. }) => *number,
+        _ => 0,
+    })
+}
+
+/// For a page event: the page. Borrowed: valid only during the callback, and
+/// not to be freed; keep it with [`pagescan_page_clone`]. NULL otherwise.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_event_page(event: *const PagescanEvent) -> *const PagescanPage {
+    guard(ptr::null(), || match event_of(event).map(|e| &e.body) {
+        Some(EventBody::Page { page, .. }) => ptr::from_ref(page),
+        _ => ptr::null(),
+    })
+}
+
+/// For a done event: how the scan ended. `PAGESCAN_STATUS_OK` for one that
+/// completed, `PAGESCAN_STATUS_CANCELLED` for one that was stopped (not a
+/// failure), otherwise the error. `PAGESCAN_STATUS_INVALID_ARGUMENT` for any
+/// other event.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_event_status(event: *const PagescanEvent) -> PagescanStatus {
+    guard(PagescanStatus::Panic, || {
+        match event_of(event).map(|e| &e.body) {
+            Some(EventBody::Done { status, .. }) => *status,
+            _ => PagescanStatus::InvalidArgument,
+        }
+    })
+}
+
+/// For a done event: the error message, or "" when the scan completed.
+/// Borrowed: valid only during the callback. Never NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_event_message(event: *const PagescanEvent) -> *const c_char {
+    guard(c"".as_ptr(), || match event_of(event).map(|e| &e.body) {
+        Some(EventBody::Done { message, .. }) => message.as_ptr(),
+        _ => c"".as_ptr(),
+    })
+}
+
+/// For a done event: how many pages the scan delivered, which is also how many
+/// a cancelled or failed scan produced. 0 otherwise.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_event_delivered(event: *const PagescanEvent) -> usize {
+    guard(0, || match event_of(event).map(|e| &e.body) {
+        Some(EventBody::Done { delivered, .. }) => *delivered,
+        _ => 0,
     })
 }
 

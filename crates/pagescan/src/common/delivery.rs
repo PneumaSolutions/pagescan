@@ -34,6 +34,7 @@ impl<'a> Pages<'a> {
         }
     }
 
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub(crate) fn with_activity(mut self, activity: Activity) -> Self {
         self.activity = Some(activity);
         self
@@ -52,6 +53,7 @@ impl<'a> Pages<'a> {
     }
 
     /// Pages accepted so far, streamed or kept.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub(crate) fn count(&self) -> usize {
         self.count
     }
