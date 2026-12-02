@@ -26,6 +26,8 @@ classifiers = [
 
 [project.urls]
 Repository = "https://github.com/PneumaSolutions/pagescan"
+Changelog = "https://github.com/PneumaSolutions/pagescan/blob/main/CHANGELOG.md"
+Issues = "https://github.com/PneumaSolutions/pagescan/issues"
 
 [tool.maturin]
 python-source = "python"

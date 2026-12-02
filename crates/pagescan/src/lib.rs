@@ -7,8 +7,7 @@
 //! * [`output::save`] writes pages to a folder as PNG, JPEG or a single PDF.
 //!
 //! Backends: Windows uses WIA 2.0 with a WIA 1.0 fallback (`src/windows`).
-//! macOS uses ImageCaptureCore (`src/macos`); it is not yet tested on scanner
-//! hardware. Linux uses SANE (`src/linux`), loaded at run time, so there is
+//! macOS uses ImageCaptureCore (`src/macos`). Linux uses SANE (`src/linux`), loaded at run time, so there is
 //! no build-time dependency on it; when it is not installed, calls fail with
 //! [`ErrorKind::SaneMissing`]. On macOS, call [`scan`] from the main thread: it pumps the main
 //! run loop while waiting for the scanner. [`list_scanners`] may be called
@@ -613,6 +612,10 @@ fn mark_cancelled(mut outcome: ScanOutcome) -> ScanOutcome {
 /// when [`scan`] is called, so a cancel reaches the scan most recently started
 /// however early it comes, and a cancel sent between scans reaches neither. A driver that ignores it is given
 /// up on, as described under [`ScanOptions::timeout`].
+///
+/// A cancel sent before [`scan`] has started its scan is lost. A GUI app
+/// that runs [`scan`] on a worker thread can lose a Stop pressed just as the
+/// scan starts: use [`start_scan`] and [`ScanHandle::cancel`] instead.
 pub fn cancel() {
     #[cfg(windows)]
     wia::cancel();

@@ -1,8 +1,16 @@
 name: Release
 
-# Push a tag like v0.1.0 to build the Python wheels and the C shared
-# libraries and create a draft GitHub release. Running it by hand
-# (workflow_dispatch) builds and packages only, as a dry run.
+# Push a tag matching the workspace version (v0.1.0 for version 0.1.0) to
+# build the Python wheels, the sdist and the C shared libraries, then publish
+# the pagescan crate to crates.io, the Python package to PyPI, and a GitHub
+# release with the C libraries. Running it by hand (workflow_dispatch) builds
+# and packages only, as a dry run, which is how to check the files before a
+# release.
+#
+# Both registries are reached by trusted publishing: each one trusts this
+# workflow in this repository, by name, so there are no API tokens to store.
+# The `crates-io` and `pypi` environments are the ones each registry is told
+# to expect.
 #
 # Nothing here is code-signed: the wheels and the C libraries are unsigned,
 # and whoever bundles them into an app signs the app.
@@ -11,7 +19,7 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
-# Build jobs only read the repository; the release job gets write access.
+# Build jobs only read the repository; the publishing jobs get what they need.
 permissions:
   contents: read
 
@@ -19,8 +27,32 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  version:
+    name: Check the version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The crate, the Python package and the C library all take their
+      # version from their Cargo.toml, so all three must match the tag.
+      - name: Tag matches the workspace version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          versions="$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name | startswith("pagescan")) | "\(.name) \(.version)"')"
+          echo "$versions"
+          echo "$versions" | while read -r name version; do
+            if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+              echo "::error::tag ${GITHUB_REF_NAME} does not match ${name} ${version} (expected v${version})"
+              exit 1
+            fi
+          done
+
   wheels:
     name: Wheel (${{ matrix.name }})
+    needs: version
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -55,6 +87,7 @@ jobs:
 
   sdist:
     name: Source distribution
+    needs: version
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -74,6 +107,7 @@ jobs:
 
   clib:
     name: C library (${{ matrix.name }})
+    needs: version
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -146,8 +180,62 @@ jobs:
           path: pagescan-c-*.zip
           if-no-files-found: error
 
+  crates-io:
+    name: Publish to crates.io
+    if: startsWith(github.ref, 'refs/tags/')
+    # Only once everything has built, so the registries and the GitHub
+    # release get the version together or not at all.
+    needs: [wheels, sdist, clib]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A version already there is left alone, not failed on: crates.io only
+      # trusts a workflow for a crate that already exists, so the first
+      # version is published by hand, and a rerun of a release whose PyPI
+      # half failed should not fail here instead.
+      - name: Is this version already on crates.io?
+        id: published
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          status="$(curl -s -o /dev/null -w '%{http_code}' \
+            -A 'pagescan release (github.com/PneumaSolutions/pagescan)' \
+            "https://crates.io/api/v1/crates/pagescan/${version}")"
+          echo "already=$([ "$status" = 200 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        if: steps.published.outputs.already != 'true'
+        id: auth
+      - if: steps.published.outputs.already != 'true'
+        run: cargo publish --locked -p pagescan
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  pypi:
+    name: Publish to PyPI
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [wheels, sdist, clib]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: wheel-*
+          merge-multiple: true
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
   release:
-    name: Draft release
+    name: GitHub release
     needs: [wheels, sdist, clib]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
@@ -161,10 +249,10 @@ jobs:
           merge-multiple: true
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
-      - name: Create draft release
+      - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* \
-            --repo "$GITHUB_REPOSITORY" --draft --title "pagescan $GITHUB_REF_NAME" \
-            --notes "See CHANGELOG.md. Wheels (Python 3.9+, abi3) and C shared libraries are unsigned. The macOS backend has not yet been tested on scanner hardware."
+            --repo "$GITHUB_REPOSITORY" --title "pagescan $GITHUB_REF_NAME" \
+            --notes "See CHANGELOG.md. Wheels (Python 3.9+, abi3) and C shared libraries are unsigned."

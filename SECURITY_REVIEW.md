@@ -469,7 +469,9 @@ Checked, and what came of it:
   with `Python::attach`, so no lock ordering exists to invert. Nothing owned
   by Python is created or dropped while the GIL is released: callbacks are
   held as `Py` values that are only used and dropped inside `attach` or after
-  `detach` returns, and the slot holding a callback's exception is a plain
+  `detach` returns (one exception: when `start_scan` is refused, its unused
+  callback is dropped inside `detach`, and PyO3 defers that release until the
+  GIL is next held), and the slot holding a callback's exception is a plain
   mutex that is never held across a Python call. The Python tests assert
   that another thread runs while a scan does. An exception or Ctrl-C in a
   callback cancels the scan and is raised after it returns.

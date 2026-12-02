@@ -1058,7 +1058,7 @@ charters:
     ideas: [every source your scanner has, odd paper sizes, receipts, photos, thick books on the glass]
   - id: PS-CH-02
     title: macOS first contact
-    mission: Explore the macOS backend on real hardware (it has never run on a scanner before 0.1.0) to find hangs, crashes, wrong sources and wrong page sizes.
+    mission: Explore the macOS backend on more hardware than the one network scanner it was tested on to find hangs, crashes, wrong sources and wrong page sizes.
     areas: [macos, scan, list]
     needs: "macos"
     risk: high

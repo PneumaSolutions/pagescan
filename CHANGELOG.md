@@ -8,6 +8,20 @@ uses [Semantic Versioning](https://semver.org/).
 
 First public release.
 
+### Publishing, and fixes for apps that embed it
+
+- The core crate is published to crates.io as `pagescan`, and the Python
+  package to PyPI as `pagescan`. Pushing a version tag runs `release.yml`,
+  which checks the tag against the crate versions, builds everything, and
+  then publishes the crate, the wheels and sdist, and a GitHub release with
+  the C libraries. The registries are reached by trusted publishing.
+- C: `pagescan_start_scan` now writes `*out_scan` before the first event is
+  delivered, so a Done handler may free the memory `out_scan` points into.
+- Python: a `start_scan` callback that comes while the interpreter shuts
+  down is dropped instead of calling into it.
+- Docs: calling the C API from C# (P/Invoke), and why a GUI app should use
+  `start_scan` rather than cancel a blocking `scan` from another thread.
+
 ### Python and C bindings; the command-line tool is gone
 
 - **Removed the `pagescan` command-line tool** (the binary target, its JSON
@@ -36,7 +50,7 @@ First public release.
   Python tests against SANE's test backend and the simulated eSCL scanner;
   a C program linked against the shared library on every OS; a check that
   the committed header is current. The release workflow builds the wheels,
-  an sdist and the C libraries and drafts a GitHub release.
+  an sdist and the C libraries, then publishes them (see above).
 
 ### Event-driven scans
 
@@ -223,7 +237,10 @@ Changes from the pre-release security review (see SECURITY_REVIEW.md):
 - Windows 11 x64 with an HP Color LaserJet Pro MFP 3301 over eSCL (network),
   through both WIA 2.0 and WIA 1.0: `list`, and 300 DPI flatbed scans to gray
   PNG, color PNG and gray PDF (full 2550 x 3507 page).
-- Not yet tested: macOS, Windows arm64, USB scanners, document feeders,
-  duplex, and cancelling a scan in progress.
+- macOS with an HP OfficeJet 5200 series over the network, inside Paperback:
+  listing, flatbed, document feeder, duplex, and cancelling a scan in
+  progress.
+- Not yet tested: Windows arm64, USB scanners, and document feeders, duplex
+  and cancelling on Windows.
 
 [0.1.0]: https://github.com/PneumaSolutions/pagescan/releases/tag/v0.1.0

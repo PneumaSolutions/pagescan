@@ -123,8 +123,6 @@ blocking: neither binding redesigns the core into an event-driven API.
 
 ## macOS backend
 
-> Not yet tested on scanner hardware.
-
 - **Threading.** ImageCaptureCore delivers delegate callbacks on the main
   thread. The backend requires the main thread (`MainThreadMarker`) and runs
   `NSRunLoop` in 50 ms slices until the callback it waits for arrives, with

@@ -9,9 +9,11 @@ description = "Scan pages from flatbed and feeder scanners on Windows (WIA), mac
 repository = "https://github.com/PneumaSolutions/pagescan"
 readme = "../../README.md"
 keywords = ["scanner", "wia", "sane", "accessibility", "scanning"]
-categories = ["multimedia::images", "os::windows-apis", "os::macos-apis"]
-# Not published to crates.io yet; remove this line to allow `cargo publish`.
-publish = false
+categories = ["hardware-support", "multimedia::images", "os::windows-apis", "os::macos-apis", "os::linux-apis"]
+
+[package.metadata.docs.rs]
+# The backends are compiled per platform, so build the docs for each.
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin"]
 
 [lib]
 name = "pagescan"
