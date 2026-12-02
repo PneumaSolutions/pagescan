@@ -214,3 +214,6 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
         with:
           command: check
+      # The Python wheel ships its own copy of the third-party licenses.
+      - name: The wheel's third-party licenses match the repository's
+        run: cmp THIRD-PARTY-LICENSES.html crates/pagescan-py/THIRD-PARTY-LICENSES.html

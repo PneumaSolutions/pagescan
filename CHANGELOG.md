@@ -15,6 +15,9 @@ First public release.
   which checks the tag against the crate versions, builds everything, and
   then publishes the crate, the wheels and sdist, and a GitHub release with
   the C libraries. The registries are reached by trusted publishing.
+- The Python wheel and sdist now carry `THIRD-PARTY-LICENSES.html`, the
+  licenses of the Rust libraries compiled into them, and the list now covers
+  the Linux dependencies too.
 - C: `pagescan_start_scan` now writes `*out_scan` before the first event is
   delivered, so a Done handler may free the memory `out_scan` points into.
 - Python: a `start_scan` callback that comes while the interpreter shuts
