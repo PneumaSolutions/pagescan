@@ -19,9 +19,12 @@
 //! On other platforms they return an error, but the image, PDF and output
 //! helpers (`src/common`) work everywhere.
 //!
-//! Threads: never call [`scan`] or [`list_scanners`] from a UI thread. On
-//! Windows and Linux, use a worker thread. On macOS, [`scan`] must start on
-//! the main thread, as above. One scan runs at a time: a second [`scan`]
+//! Threads: [`start_scan`] never blocks and is the way to scan from a GUI app
+//! on every platform: it reports events to a callback, from a thread of the
+//! library's (Windows, Linux) or from the main run loop (macOS). Never call
+//! the blocking [`scan`] or [`list_scanners`] from a UI thread. On Windows and
+//! Linux, use a worker thread for them. On macOS, [`scan`] must start on the
+//! main thread, as above. One scan runs at a time: a second [`scan`]
 //! while one runs returns an error at once (Windows and Linux; macOS also
 //! refuses a scan during a scanner search).
 use serde::{Deserialize, Serialize};
@@ -38,6 +41,7 @@ mod sane;
 #[path = "windows/mod.rs"]
 mod wia;
 
+pub use common::handle::ScanHandle;
 pub use common::{decode, output, pdf, resolution};
 
 pub use image::DynamicImage;
@@ -65,7 +69,7 @@ pub(crate) fn debug(message: &str) {
 /// The message when a saved device ID no longer matches a scanner. Device IDs
 /// can change (a USB bus address after a replug, a network address), so it
 /// says to look again; it does not name a command, which library callers lack.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub(crate) const NOT_FOUND: &str = "The scanner was not found. Check that it is switched on and connected, then look for scanners again: its ID may have changed.";
 
 /// A scanner.
@@ -168,7 +172,8 @@ pub struct ScanOptions {
     /// later. Connecting to the scanner has limits of its own on macOS (30
     /// seconds to open it, 20 to switch source), whatever this is set to.
     pub timeout: Duration,
-    /// macOS only, for GUI apps that scan from their main thread: while the
+    /// macOS only, and only for the blocking [`scan`] and
+    /// [`scan_with_pages`] (which run the main run loop themselves): while the
     /// scan waits for the scanner, also dispatch the app's pending AppKit
     /// events, so its windows respond and a Stop button can call [`cancel`].
     /// The app's event handlers then run during the scan, so it must keep
@@ -245,6 +250,14 @@ pub enum ErrorKind {
     /// callback asking to stop). Pages finished before that are kept. A
     /// program should not show this as a failure.
     Cancelled,
+    /// A scan from the document feeder was refused because the scanner
+    /// reports its feeder empty. Only some network scanners can say so (see
+    /// the README), and only on Windows, so a scan that finds nothing in the
+    /// feeder may still end differently elsewhere.
+    FeederEmpty,
+    /// A scan from the document feeder was refused because the scanner
+    /// reports a paper jam in it.
+    FeederJam,
 }
 
 impl ErrorKind {
@@ -255,6 +268,8 @@ impl ErrorKind {
             Self::Other => None,
             Self::SaneMissing => Some("sane_missing"),
             Self::Cancelled => Some("cancelled"),
+            Self::FeederEmpty => Some("feeder_empty"),
+            Self::FeederJam => Some("feeder_jam"),
         }
     }
 }
@@ -296,6 +311,158 @@ pub enum Progress {
     /// Data is arriving for a page whose size the scanner didn't give, so no
     /// percent can be reported. Sent at most once a second while it lasts.
     Receiving,
+}
+
+/// What a scan started with [`start_scan`] reports.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ScanEvent {
+    /// Progress, as in [`scan`].
+    Progress(Progress),
+    /// A finished page, by value: `number` is its 1-based position and
+    /// `image` is already normalized to the requested color mode. Pages come
+    /// in order, and the matching [`Progress::PageDone`] comes right before
+    /// the page on macOS and Linux (on Windows it can arrive a little after
+    /// it, since decoding runs ahead of delivery). Nothing keeps them.
+    Page { number: usize, image: DynamicImage },
+    /// The scan ended. The last event of every scan, and delivered exactly
+    /// once. [`ScanOutcome::error`] is `None` for a scan that completed, an
+    /// error of kind [`ErrorKind::Cancelled`] for one that was stopped (see
+    /// [`ScanHandle::cancel`]), and any other error for a failure.
+    /// [`ScanOutcome::pages`] is empty, since every page was delivered as a
+    /// [`ScanEvent::Page`]; [`ScanOutcome::delivered`] counts them, so a
+    /// cancelled or failed scan still says how many pages it produced.
+    Done(ScanOutcome),
+}
+
+/// Start a scan and return at once. `on_event` gets the scan's events, and
+/// the scan's own [`ScanHandle`] with each, so it can stop the scan (or note
+/// that it is done) without having to wait for this function to return.
+///
+/// Where the callback runs: on Windows and Linux, on a thread the library
+/// starts for this scan, which ends after `Done`. On macOS, on the main
+/// thread, from its run loop (ImageCaptureCore delivers its callbacks there,
+/// and the scan is driven by them, not by a nested run loop of the
+/// library's), so the app's own run loop must be running, as any AppKit app's
+/// is; a scan started from another thread is begun there too. Never assume
+/// the callback runs on the thread that called this. The events of one scan
+/// come one at a time, in order. The callback should return quickly (on
+/// Windows and Linux a slow one holds the scanner back; on macOS it holds the
+/// main thread), must not call [`ScanHandle::wait`], and may call
+/// [`ScanHandle::cancel`], or [`start_scan`] for the next scan once it has
+/// seen `Done`. A panic in the callback ends the scan.
+///
+/// If the main run loop never runs the scan (it is not running, or is blocked),
+/// the scan ends after 20 seconds with an error in `Done`, delivered from a
+/// library thread, and the handle is done.
+///
+/// Only one scan runs at a time. Starting another while one runs returns an
+/// error at once (the same on every platform), and cancelling through a
+/// handle only ever reaches that handle's scan. Errors that come up later,
+/// such as an unknown device or a scanner that does not answer, arrive in
+/// `Done`, not here.
+pub fn start_scan(
+    options: &ScanOptions,
+    on_event: impl FnMut(&ScanHandle, ScanEvent) + Send + 'static,
+) -> Result<ScanHandle, ScanError> {
+    check_options(options)?;
+    let slot = claim_slot()?;
+    start_platform(options.clone(), Box::new(on_event), slot)
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+type Slot = common::busy::ScanSlot;
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+type Slot = ();
+
+fn claim_slot() -> Result<Slot, ScanError> {
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    {
+        common::busy::ScanSlot::claim()
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        Ok(())
+    }
+}
+
+fn check_options(options: &ScanOptions) -> Result<(), ScanError> {
+    if !(resolution::MINIMUM_DPI..=resolution::MAXIMUM_DPI).contains(&options.dpi) {
+        return Err(ScanError::new(format!(
+            "DPI must be between {} and {}.",
+            resolution::MINIMUM_DPI,
+            resolution::MAXIMUM_DPI
+        )));
+    }
+    Ok(())
+}
+
+type Sink = Box<dyn FnMut(&ScanHandle, ScanEvent) + Send>;
+
+/// Windows and Linux: the blocking engine, run on a thread of its own.
+#[cfg(any(windows, target_os = "linux"))]
+fn start_platform(
+    options: ScanOptions,
+    mut sink: Sink,
+    slot: Slot,
+) -> Result<ScanHandle, ScanError> {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let (handle, finisher) = ScanHandle::new();
+    let flag = handle.flag();
+    let thread_flag = flag.clone();
+    let thread_handle = handle.clone();
+    std::thread::Builder::new()
+        .name("pagescan-scan".into())
+        .spawn(move || {
+            // Marks the handle done however this thread ends.
+            let _finisher = finisher;
+            let sink_cell = std::cell::RefCell::new(&mut sink);
+            // Pages handed to the callback, to report after a panic.
+            let sent = std::cell::Cell::new(0usize);
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                let mut on_page = |number: usize, image: DynamicImage| {
+                    sent.set(sent.get() + 1);
+                    (sink_cell.borrow_mut())(&thread_handle, ScanEvent::Page { number, image })
+                };
+                run_engine(
+                    &options,
+                    thread_flag.clone(),
+                    |progress| {
+                        (sink_cell.borrow_mut())(&thread_handle, ScanEvent::Progress(progress))
+                    },
+                    Some(&mut on_page),
+                )
+            }))
+            .unwrap_or_else(|_| {
+                // A panic in the caller's callback (or a bug): stop the scan.
+                thread_flag.store(true, std::sync::atomic::Ordering::Release);
+                ScanOutcome {
+                    delivered: sent.get(),
+                    error: Some(ScanError::new(
+                        "The scan stopped because of an internal error.",
+                    )),
+                    ..ScanOutcome::default()
+                }
+            });
+            // The next scan may start from the Done handler.
+            drop(slot);
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                (sink_cell.borrow_mut())(&thread_handle, ScanEvent::Done(mark_cancelled(outcome)))
+            }));
+        })
+        .map_err(|e| ScanError::new(format!("Could not start the scan thread: {e}")))?;
+    Ok(handle)
+}
+
+/// macOS: driven by the main thread's run loop (see `macos`).
+#[cfg(target_os = "macos")]
+fn start_platform(options: ScanOptions, sink: Sink, slot: Slot) -> Result<ScanHandle, ScanError> {
+    Ok(ica::start(options, sink, slot))
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn start_platform(_: ScanOptions, _: Sink, _: Slot) -> Result<ScanHandle, ScanError> {
+    Err(unsupported())
 }
 
 /// List scanners and their sources.
@@ -358,51 +525,53 @@ fn scan_into(
     progress: impl FnMut(Progress),
     on_page: Option<common::delivery::OnPage<'_>>,
 ) -> ScanOutcome {
-    if !(resolution::MINIMUM_DPI..=resolution::MAXIMUM_DPI).contains(&options.dpi) {
-        return ScanOutcome {
-            pages: vec![],
-            delivered: 0,
-            error: Some(ScanError::new(format!(
-                "DPI must be between {} and {}.",
-                resolution::MINIMUM_DPI,
-                resolution::MAXIMUM_DPI
-            ))),
-        };
+    let refused = |error| ScanOutcome {
+        error: Some(error),
+        ..ScanOutcome::default()
+    };
+    if let Err(e) = check_options(options) {
+        return refused(e);
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
-        mark_cancelled(wia::scan(options, progress, on_page))
+        let _slot = match claim_slot() {
+            Ok(slot) => slot,
+            Err(e) => return refused(e),
+        };
+        mark_cancelled(run_engine(
+            options,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            progress,
+            on_page,
+        ))
     }
     #[cfg(target_os = "macos")]
     {
         mark_cancelled(ica::scan(options, progress, on_page))
     }
-    #[cfg(target_os = "linux")]
-    {
-        mark_cancelled(sane::scan(options, progress, on_page))
-    }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = (progress, on_page);
-        ScanOutcome {
-            pages: vec![],
-            delivered: 0,
-            error: Some(unsupported()),
-        }
+        refused(unsupported())
     }
 }
 
-/// Give a scan that the caller stopped the kind [`ErrorKind::Cancelled`].
-/// The backends all end such a scan with the same message.
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-fn mark_cancelled(mut outcome: ScanOutcome) -> ScanOutcome {
-    if let Some(error) = &mut outcome.error
-        && error.kind == ErrorKind::Other
-        && error.message == common::CANCELLED_MESSAGE
+/// The blocking engine of Windows and Linux, with the scan's own stop flag.
+#[cfg(any(windows, target_os = "linux"))]
+fn run_engine(
+    options: &ScanOptions,
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    progress: impl FnMut(Progress),
+    on_page: Option<common::delivery::OnPage<'_>>,
+) -> ScanOutcome {
+    #[cfg(windows)]
     {
-        error.kind = ErrorKind::Cancelled;
+        wia::scan(options, flag, progress, on_page)
     }
-    outcome
+    #[cfg(target_os = "linux")]
+    {
+        sane::scan(options, flag, progress, on_page)
+    }
 }
 
 /// Number of threads still blocked in a scanner driver after
@@ -424,6 +593,18 @@ pub fn stuck_driver_threads() -> usize {
     {
         0
     }
+}
+
+/// Give a scan that the caller stopped the kind [`ErrorKind::Cancelled`].
+/// The backends all end such a scan with the same message.
+fn mark_cancelled(mut outcome: ScanOutcome) -> ScanOutcome {
+    if let Some(error) = &mut outcome.error
+        && error.kind == ErrorKind::Other
+        && error.message == common::CANCELLED_MESSAGE
+    {
+        error.kind = ErrorKind::Cancelled;
+    }
+    outcome
 }
 
 /// Ask a running [`scan`] to stop. Pages finished so far are kept, and the
@@ -463,6 +644,8 @@ mod tests {
         assert_eq!(ErrorKind::Other.code(), None);
         assert_eq!(ErrorKind::SaneMissing.code(), Some("sane_missing"));
         assert_eq!(ErrorKind::Cancelled.code(), Some("cancelled"));
+        assert_eq!(ErrorKind::FeederEmpty.code(), Some("feeder_empty"));
+        assert_eq!(ErrorKind::FeederJam.code(), Some("feeder_jam"));
         assert_eq!(ScanError::new("x").kind, ErrorKind::Other);
         assert_eq!(
             ScanError::new("x").with_kind(ErrorKind::SaneMissing).kind,

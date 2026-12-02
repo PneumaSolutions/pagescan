@@ -109,6 +109,10 @@ jobs:
         run: cargo test --locked --workspace --exclude pagescan-py
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: C program under AddressSanitizer and UBSan
+        run: |
+          rustup toolchain install nightly --profile minimal
+          crates/pagescan-ffi/tests/c/asan.sh nightly
       - name: Python against the SANE test backend
         run: python -m pytest -q crates/pagescan-py/tests
       - name: Python against a simulated eSCL network scanner (sane-airscan)
