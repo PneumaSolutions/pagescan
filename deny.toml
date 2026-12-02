@@ -29,6 +29,9 @@ allow = [
     "CC0-1.0",
 ]
 confidence-threshold = 0.9
+# cbindgen generates the C header at build time. It is a build tool and is not
+# linked into anything pagescan ships.
+exceptions = [{ allow = ["MPL-2.0"], crate = "cbindgen" }]
 
 [bans]
 multiple-versions = "warn"

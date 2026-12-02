@@ -1,7 +1,11 @@
 name: Release
 
-# Push a tag like v0.1.0 to build binaries and create a draft GitHub release.
-# Running it by hand (workflow_dispatch) builds and packages only, as a dry run.
+# Push a tag like v0.1.0 to build the Python wheels and the C shared
+# libraries and create a draft GitHub release. Running it by hand
+# (workflow_dispatch) builds and packages only, as a dry run.
+#
+# Nothing here is code-signed: the wheels and the C libraries are unsigned,
+# and whoever bundles them into an app signs the app.
 on:
   push:
     tags: ["v*"]
@@ -15,17 +19,71 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  windows:
-    name: Windows ${{ matrix.arch }}
-    runs-on: windows-latest
+  wheels:
+    name: Wheel (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - arch: x64
-            target: x86_64-pc-windows-msvc
-          - arch: arm64
-            target: aarch64-pc-windows-msvc
+          - { name: Linux x86_64, os: ubuntu-latest, target: x86_64, manylinux: auto }
+          - { name: Windows x64, os: windows-latest, target: x64, manylinux: auto }
+          - { name: macOS universal2, os: macos-latest, target: universal2-apple-darwin, manylinux: auto }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      # One wheel per platform serves every Python from 3.9 on (abi3).
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
+        with:
+          working-directory: crates/pagescan-py
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --locked --out dist
+      - name: Import the built wheel
+        shell: bash
+        run: tests/wheels/check_wheel.sh crates/pagescan-py/dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ matrix.target }}
+          path: crates/pagescan-py/dist
+          if-no-files-found: error
+
+  sdist:
+    name: Source distribution
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
+        with:
+          working-directory: crates/pagescan-py
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-sdist
+          path: crates/pagescan-py/dist
+          if-no-files-found: error
+
+  clib:
+    name: C library (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux x86_64, os: ubuntu-latest, target: x86_64-unknown-linux-gnu, id: linux-x86_64 }
+          - { name: Windows x64, os: windows-latest, target: x86_64-pc-windows-msvc, id: windows-x64 }
+          - { name: Windows arm64, os: windows-latest, target: aarch64-pc-windows-msvc, id: windows-arm64 }
+          - { name: macOS universal, os: macos-latest, target: universal, id: macos-universal }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,65 +93,62 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-          rustup target add ${{ matrix.target }}
+          if [ "${{ matrix.target }}" = universal ]; then
+            rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          else
+            rustup target add ${{ matrix.target }}
+          fi
       - name: Build
-        run: cargo build --locked --release --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          if [ "${{ matrix.target }}" = universal ]; then
+            cargo build --locked --release -p pagescan-ffi --target aarch64-apple-darwin
+            cargo build --locked --release -p pagescan-ffi --target x86_64-apple-darwin
+          else
+            cargo build --locked --release -p pagescan-ffi --target ${{ matrix.target }}
+          fi
       - name: Package
-        shell: pwsh
+        shell: bash
         env:
           # Passed through the environment, never pasted into the script.
           REF_NAME: ${{ github.ref_name }}
-          ARCH: ${{ matrix.arch }}
+          ID: ${{ matrix.id }}
           TARGET: ${{ matrix.target }}
         run: |
-          $name = "pagescan-$env:REF_NAME-windows-$env:ARCH"
-          New-Item -ItemType Directory $name | Out-Null
-          Copy-Item "target/$env:TARGET/release/pagescan.exe", README.md, LICENSE, CHANGELOG.md, THIRD-PARTY-LICENSES.html $name
-          Compress-Archive -Path $name -DestinationPath "$name.zip"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-${{ matrix.arch }}
-          path: pagescan-*.zip
-          if-no-files-found: error
-
-  macos:
-    name: macOS universal
-    runs-on: macos-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      - name: Build
-        run: |
-          cargo build --locked --release --target aarch64-apple-darwin
-          cargo build --locked --release --target x86_64-apple-darwin
-      - name: Package
-        run: |
-          name="pagescan-${GITHUB_REF_NAME}-macos-universal"
+          name="pagescan-c-${REF_NAME//\//-}-$ID"
           mkdir "$name"
-          lipo -create -output "$name/pagescan" \
-            target/aarch64-apple-darwin/release/pagescan \
-            target/x86_64-apple-darwin/release/pagescan
-          lipo -info "$name/pagescan"
-          # Ad-hoc signature only. Pneuma signs and notarizes official builds.
-          codesign --force --sign - "$name/pagescan"
-          cp README.md LICENSE CHANGELOG.md THIRD-PARTY-LICENSES.html "$name/"
-          zip -r "$name.zip" "$name"
+          case "$ID" in
+            macos-universal)
+              lipo -create -output "$name/libpagescan.dylib" \
+                target/aarch64-apple-darwin/release/libpagescan.dylib \
+                target/x86_64-apple-darwin/release/libpagescan.dylib
+              lipo -info "$name/libpagescan.dylib"
+              ;;
+            windows-*)
+              cp "target/$TARGET/release/pagescan.dll" "target/$TARGET/release/pagescan.dll.lib" "$name/"
+              ;;
+            *)
+              # The library's SONAME is libpagescan.so.0: ship that file and a
+              # link under the name the linker looks for.
+              cp "target/$TARGET/release/libpagescan.so" "$name/libpagescan.so.0"
+              ln -s libpagescan.so.0 "$name/libpagescan.so"
+              ;;
+          esac
+          cp crates/pagescan-ffi/include/pagescan.h README.md LICENSE CHANGELOG.md THIRD-PARTY-LICENSES.html "$name/"
+          if [ "${ID#windows}" != "$ID" ]; then
+            7z a "$name.zip" "$name" > /dev/null
+          else
+            zip -r "$name.zip" "$name" > /dev/null
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: macos-universal
-          path: pagescan-*.zip
+          name: clib-${{ matrix.id }}
+          path: pagescan-c-*.zip
           if-no-files-found: error
 
   release:
     name: Draft release
-    needs: [windows, macos]
+    needs: [wheels, sdist, clib]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -105,11 +160,11 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Checksums
-        run: cd dist && sha256sum *.zip > SHA256SUMS.txt && cat SHA256SUMS.txt
+        run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" --draft --title "pagescan $GITHUB_REF_NAME" \
-            --notes "See CHANGELOG.md. The macOS build has not yet been tested on scanner hardware."
+            --notes "See CHANGELOG.md. Wheels (Python 3.9+, abi3) and C shared libraries are unsigned. The macOS backend has not yet been tested on scanner hardware."

@@ -5,3 +5,8 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+__pycache__/
+*.pyc
+.venv/
+/dist/
+crates/*/dist/

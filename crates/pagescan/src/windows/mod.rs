@@ -599,7 +599,7 @@ fn finish_page(state: &mut CaptureState) -> Result<()> {
 
 pub(crate) fn stopped(state: &CaptureState) -> Option<Error> {
     if state.stop.load(Ordering::Acquire) {
-        Some(error("The scan was cancelled."))
+        Some(error(crate::common::CANCELLED_MESSAGE))
     } else if state.timed_out.load(Ordering::Acquire) || state.activity.expired(Instant::now()) {
         state.timed_out.store(true, Ordering::Release);
         Some(error("The scan timed out."))
@@ -773,6 +773,16 @@ pub fn scan(
     mut progress: impl FnMut(Progress),
     on_page: Option<OnPage<'_>>,
 ) -> ScanOutcome {
+    let _slot = match crate::common::busy::ScanSlot::claim() {
+        Ok(slot) => slot,
+        Err(error) => {
+            return ScanOutcome {
+                pages: vec![],
+                delivered: 0,
+                error: Some(error),
+            };
+        }
+    };
     let activity = Activity::new(options.timeout);
     let mut delivery = Pages::new(on_page).with_activity(activity.clone());
     let stop = begin_scan();
