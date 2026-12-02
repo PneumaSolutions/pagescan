@@ -69,8 +69,6 @@ All of these must be true for the exact commit to be tagged and signed:
 5. Every assigned charter has session notes, and every bug from them is triaged (fixed, or deferred with a severity of Medium or lower).
 6. README Status, CHANGELOG "Tested" and the draft release notes match what actually passed (PS-REL-009). Anything not tested still says so.
 
-Special rule for 0.1.0: the macOS backend has never run on a scanner. If macOS P1 cases fail and Windows passes, Mike decides whether to ship Windows only (with macOS marked experimental) or hold the release.
-
 ### Gate 2: signed build (blocks publishing)
 
 On the signed artifacts, downloaded from the draft release:

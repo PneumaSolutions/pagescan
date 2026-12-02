@@ -35,15 +35,15 @@ The crates:
 | --- | --- | --- |
 | Windows x64 | Yes | Yes: an HP Color LaserJet Pro MFP 3301 over eSCL (network), through both WIA 2.0 and WIA 1.0. listing, plus flatbed scans in gray and color PNG and gray PDF at 300 DPI. |
 | Windows arm64 | Configured in CI (not yet run) | No |
-| macOS (Apple silicon and Intel) | Type-checks | **No. The macOS backend has not been run on a Mac or a scanner yet.** |
+| macOS (Apple silicon and Intel) | Yes | Yes: an HP OfficeJet 5200 series over the network, inside Paperback. Listing, flatbed, document feeder, duplex and cancelling a scan in progress. |
 | Linux (x64, arm64) | Yes | SANE's virtual `test` scanner (flatbed, 10-sheet feeder) and a simulated eSCL network scanner through sane-airscan (flatbed, duplex feeder), in CI and on arm64. Not yet on a real scanner. |
 
 The Python and C bindings are tested on Linux against SANE's virtual test
 scanner and the simulated eSCL scanner (in CI), and their build and basic
-tests run on Windows and macOS. **Not yet tested: the macOS run loop,
-permissions and event dispatch inside a real GUI app (they need a Mac, a
-scanner and an app).** Not yet tested anywhere else: document feeders, duplex scanning, cancelling a
-scan in progress, and USB scanners. See [QA checklist](#qa-checklist). Bug
+tests run on Windows and macOS. The macOS run loop, permissions and event
+dispatch were tested inside a GUI app (Paperback). Not yet tested on
+Windows or Linux hardware: document feeders, duplex scanning and cancelling
+a scan in progress. Not yet tested anywhere: USB scanners. See [QA checklist](#qa-checklist). Bug
 reports with your scanner model are very welcome.
 
 ## Install

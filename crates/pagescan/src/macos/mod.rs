@@ -1,8 +1,5 @@
 //! macOS backend: ImageCaptureCore (`ICDeviceBrowser` + `ICScannerDevice`).
 //!
-//! NOT YET TESTED ON SCANNER HARDWARE. It type-checks for both Apple targets,
-//! but nobody has run it against a real scanner.
-//!
 //! ImageCaptureCore is asynchronous and delivers delegate callbacks on the
 //! main thread, with no way to ask for another thread or queue.
 //!

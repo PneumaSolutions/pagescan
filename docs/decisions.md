@@ -41,7 +41,9 @@ Findings from ~/work/reviews/fable-paperback-scanning-2026-11-22.md that live in
 - M8 (pagescan half): macOS scans each get their own cancel flag (`ScanFlag`, mirroring M7); `cancel()` reaches only the current scan, scanner searches have no flag so a stale cancel can never abort listing, and cancel is checked while browsing, opening the session and selecting the unit, returning "The scan was cancelled." promptly. Tests: flag scoping, stale cancel, older scan finishing. The connecting path itself needs hardware.
 - Windows and macOS changes are checked by clippy for x86_64-pc-windows-gnu and both Apple targets here, and by CI tests on those platforms; no hardware run.
 
+- 2026-12-02 Quin: the macOS backend is tested on hardware, an HP OfficeJet 5200 series over the network, inside Paperback: listing, flatbed, feeder, duplex and cancel. The macOS fixes on main came from that testing.
+- 2026-12-02 Quin: the first crates.io release of `pagescan` is published from Matt's crates.io account, not a personal one of Quin's. Later versions publish from `release.yml` with trusted publishing, like scribe-api-client.
+
 ## Open
 
-- The macOS backend has never run on real hardware. That's QA's top item.
 - Before going public: turn on private vulnerability reporting and branch protection on main.

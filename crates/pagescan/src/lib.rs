@@ -7,8 +7,7 @@
 //! * [`output::save`] writes pages to a folder as PNG, JPEG or a single PDF.
 //!
 //! Backends: Windows uses WIA 2.0 with a WIA 1.0 fallback (`src/windows`).
-//! macOS uses ImageCaptureCore (`src/macos`); it is not yet tested on scanner
-//! hardware. Linux uses SANE (`src/linux`), loaded at run time, so there is
+//! macOS uses ImageCaptureCore (`src/macos`). Linux uses SANE (`src/linux`), loaded at run time, so there is
 //! no build-time dependency on it; when it is not installed, calls fail with
 //! [`ErrorKind::SaneMissing`]. On macOS, call [`scan`] from the main thread: it pumps the main
 //! run loop while waiting for the scanner. [`list_scanners`] may be called
