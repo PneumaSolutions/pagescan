@@ -270,3 +270,123 @@ fn a_cancel_reaches_the_scan_in_progress_however_early_and_never_the_next() {
         "a cancel between scans reaches neither"
     );
 }
+
+/// Collects a scan's events from the scan's own thread.
+fn run_events(
+    options: &ScanOptions,
+    mut during: impl FnMut(usize, &crate::ScanHandle) + Send + 'static,
+) -> (Vec<usize>, Vec<crate::Progress>, ScanOutcome) {
+    use std::sync::mpsc;
+    let (sender, receiver) = mpsc::channel();
+    let handle = crate::start_scan(options, move |handle, event| {
+        if let crate::ScanEvent::Page { number, .. } = &event {
+            during(*number, handle);
+        }
+        let _ = sender.send(event);
+    })
+    .unwrap();
+    handle.wait();
+    assert!(handle.is_done());
+    let (mut pages, mut progress, mut done) = (vec![], vec![], None);
+    for event in receiver.try_iter() {
+        match event {
+            crate::ScanEvent::Page { number, .. } => pages.push(number),
+            crate::ScanEvent::Progress(p) => progress.push(p),
+            crate::ScanEvent::Done(outcome) => {
+                assert!(done.is_none(), "Done came twice");
+                done = Some(outcome);
+            }
+        }
+    }
+    (pages, progress, done.expect("Done was delivered"))
+}
+
+#[test]
+fn start_scan_delivers_progress_pages_in_order_and_one_done() {
+    if !enabled() {
+        return;
+    }
+    let _serial = serial();
+    let (pages, progress, done) = run_events(&options(SourceChoice::Feeder), |_, _| {});
+    assert_eq!(pages, (1..=10).collect::<Vec<_>>());
+    assert!(
+        progress
+            .iter()
+            .any(|p| matches!(p, crate::Progress::PageDone(_)))
+    );
+    assert!(done.error.is_none(), "{:?}", done.error);
+    assert_eq!((done.delivered, done.pages.len()), (10, 0));
+}
+
+#[test]
+fn a_handle_cancel_ends_with_cancelled_and_the_pages_so_far() {
+    if !enabled() {
+        return;
+    }
+    let _serial = serial();
+    let (pages, _, done) = run_events(&options(SourceChoice::Feeder), |number, handle| {
+        if number == 3 {
+            handle.cancel();
+        }
+    });
+    let error = done.error.expect("cancelled");
+    assert_eq!(error.kind, crate::ErrorKind::Cancelled);
+    assert!(done.delivered >= 3 && done.delivered < 10);
+    assert_eq!(pages.len(), done.delivered);
+}
+
+#[test]
+fn a_second_scan_is_refused_and_a_cancel_reaches_only_its_own_handle() {
+    if !enabled() {
+        return;
+    }
+    let _serial = serial();
+    let (first_page, seen) = std::sync::mpsc::channel();
+    let first = crate::start_scan(&options(SourceChoice::Feeder), move |_, event| {
+        if matches!(event, crate::ScanEvent::Page { .. }) {
+            let _ = first_page.send(());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    })
+    .unwrap();
+    seen.recv_timeout(Duration::from_secs(10)).unwrap();
+    let refused = crate::start_scan(&options(SourceChoice::Flatbed), |_, _| {}).unwrap_err();
+    assert!(refused.message.contains("already running"), "{refused}");
+    // The refused scan has no handle, and the first is untouched by it.
+    assert!(!first.is_done());
+    first.cancel();
+    first.wait();
+    // A cancel on the finished handle does nothing to the next scan.
+    let stale = first.clone();
+    let (pages, _, done) = run_events(&options(SourceChoice::Flatbed), move |_, _| stale.cancel());
+    assert!(done.error.is_none(), "{:?}", done.error);
+    assert_eq!(pages, [1]);
+}
+
+#[test]
+fn a_panicking_callback_ends_the_scan_and_still_finishes_the_handle() {
+    if !enabled() {
+        return;
+    }
+    let _serial = serial();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let handle = crate::start_scan(
+        &options(SourceChoice::Feeder),
+        move |_, event| match event {
+            crate::ScanEvent::Page { .. } => panic!("a callback bug"),
+            crate::ScanEvent::Done(outcome) => {
+                let _ = sender.send(outcome);
+            }
+            _ => {}
+        },
+    )
+    .unwrap();
+    handle.wait();
+    // Done still arrives, and counts the page the callback panicked on.
+    let outcome = receiver.try_recv().expect("Done");
+    assert_eq!(outcome.delivered, 1);
+    assert!(outcome.error.is_some());
+    // The slot was released: another scan can start.
+    let (_, _, done) = run_events(&options(SourceChoice::Flatbed), |_, _| {});
+    assert!(done.error.is_none(), "{:?}", done.error);
+}

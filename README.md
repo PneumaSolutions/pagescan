@@ -119,7 +119,7 @@ The whole API is in [the type stubs](crates/pagescan-py/python/pagescan/__init__
 
 **Errors** are Python exceptions. `ScanError` (a `PagescanError`) is a
 scanner or driver error, and its message is written to be read aloud. It
-also has `hresult` (Windows), `code` (`"sane_missing"`, `"cancelled"` or `None`), and
+also has `hresult` (Windows), `code` (`"sane_missing"`, `"cancelled"`, `"feeder_empty"`, `"feeder_jam"` or `None`), and
 `pages` and `delivered`: what was scanned before the error, so a feeder jam
 on page 5 still gives you pages 1 to 4. `SaneMissingError` is a `ScanError`.
 A cancelled scan also ends with a `ScanError` whose `code` is `"cancelled"`
@@ -129,65 +129,108 @@ by your `on_page` or `on_progress` cancels the scan and is raised from
 `scan()`, with `pages` and `delivered` set on it as on a `ScanError`. So is
 Ctrl-C (it is noticed whenever a progress event arrives).
 
-### Threads: never call these from a UI thread
+### Scanning in a GUI app: `start_scan`
 
 `list_scanners()` and `scan()` block until they finish, which can take
-seconds or minutes (a feeder run, a network scanner that is slow to answer).
-They release the GIL while they wait, so other Python threads keep running,
-but they still hold the calling thread, so a GUI app must not call them
-from its UI thread. Which thread to use depends on the platform:
-
-- **Windows and Linux:** call both from a worker thread.
-- **macOS:** `scan()` must **start on the main thread**. Only
-  `list_scanners()` may run from a worker thread.
-
-Only one scan runs at a time on every platform. A second `scan()` while one
-runs raises `ScanError` at once.
-
-On Windows and Linux, run the call on a worker thread and hand the results
-to the UI thread the way your toolkit does (`wx.CallAfter`, a Qt signal,
-`loop.call_soon_threadsafe`):
+seconds or minutes, so a GUI app must not call them from its UI thread. For
+scanning, use `start_scan(device_id, on_event, ...)` instead. It returns a
+`ScanHandle` at once and never blocks, so the UI thread may call it, on every
+platform. The scan reports **events**: any number of `"progress"` and
+`"page"` events, then exactly one `"done"`. `handle.cancel()` stops that scan
+and only that scan, and `handle.wait(timeout)` waits for the end if a worker
+thread needs to.
 
 ```python
-import threading
+handle = pagescan.start_scan(device_id, on_event, dpi=300, color="gray")
+# Stop button:  handle.cancel()
+```
+
+An event has a `kind`, plus `progress` (a `Progress`), `number` and `page`
+(a `Page`, delivered rather than kept), and for `"done"`: `error` (`None`
+when the scan completed, otherwise a `ScanError`, not raised) and `number`
+(the pages delivered, which a cancelled or failed scan still reports). A scan
+stopped on purpose ends with `error.code == "cancelled"`; `event.ok` and
+`event.cancelled` say it in words. `event.scan` is the handle, so the callback
+can cancel without waiting for `start_scan` to return.
+
+**On macOS the scan needs the main run loop.** If it is not running (a plain
+script that sleeps or blocks on the main thread), the scan ends after 20
+seconds with an error in `done` that says so, instead of hanging.
+
+**Where the callback runs.** On Windows and Linux, on a thread the library
+starts for the scan. On macOS, on the main thread, from its run loop:
+ImageCaptureCore answers there, and the scan is driven by those answers, so
+the app's own run loop runs it and nothing special is needed to keep the
+windows responding (`app_events` is only for the blocking `scan()`). Either
+way, do not assume which thread, keep the callback short, and hand work to
+the UI the way your toolkit does. An exception in it is reported through
+`sys.unraisablehook` and stops the scan. Only one scan runs at a time: a
+second `start_scan` raises `ScanError` at once, on every platform.
+
+wxPython (`wx.CallAfter` is safe from any thread):
+
+```python
 import wx
 import pagescan
 
-def scan_in_background(frame, device_id):
-    def work():
-        try:
-            result = pagescan.scan(
-                device_id,
-                dpi=300,
-                on_page=lambda n, page: wx.CallAfter(frame.page_ready, n, page),
-                on_progress=lambda p: wx.CallAfter(frame.progress, p.kind, p.value),
-            )
-            wx.CallAfter(frame.scan_done, result.page_count, None)
-        except pagescan.ScanError as error:
-            # A scan the user stopped has code "cancelled": not a failure.
-            wx.CallAfter(frame.scan_done, len(error.pages) + error.delivered, error)
-    threading.Thread(target=work, daemon=True).start()
+class ScanFrame(wx.Frame):
+    def start(self, device_id):
+        self.handle = pagescan.start_scan(device_id, self.on_event, dpi=300)
 
-# The Stop button, on the UI thread:
-#     pagescan.cancel()
+    def on_event(self, event):  # any thread: only hand off
+        wx.CallAfter(self.show_event, event)
+
+    def show_event(self, event):  # UI thread
+        if event.kind == "page":
+            self.add_page(event.number, event.page)
+        elif event.kind == "progress":
+            self.set_progress(event.progress.kind, event.progress.value)
+        elif event.kind == "done":
+            if event.error is None:
+                self.finished(event.number)
+            elif not event.cancelled:  # a stopped scan is not an error
+                self.show_error(str(event.error))
+
+    def on_stop_button(self, _):
+        self.handle.cancel()
 ```
 
-The callbacks run on the worker thread, with the GIL held, so keep them
-short and do not touch the UI from them directly.
+PyObjC (macOS; the callback is already on the main thread, and
+`AppHelper.callAfter` is safe from any thread, so the same code is right on
+every platform):
 
-**macOS: `scan()` starts on the main thread.** ImageCaptureCore delivers its
-callbacks on the main thread only, so `scan()` must be called from the main
-thread there (from another thread it raises `ScanError`). A GUI app should
-call it from its main thread with `app_events=True`. The GIL is released
-while it waits, which is fine: the app's own pending events are dispatched
-meanwhile, so its windows answer and its Stop button can call `cancel()`, and
-toolkit handlers (PyObjC, wxPython) take the GIL back on the same thread.
-Your event handlers then run during the scan and must not start another scan
-or close the window that started it. `list_scanners()` is fine from a worker
-thread on every platform; on macOS it posts the work to the main thread,
-which must be running its run loop. Read [Threading](#threading) below
-before shipping a macOS app. A script with no GUI can simply call `scan()`
-from its main thread on any platform.
+```python
+import objc
+import pagescan
+from Foundation import NSObject
+from PyObjCTools import AppHelper
+
+class ScanController(NSObject):
+    def startScan_(self, sender):
+        self.handle = pagescan.start_scan(self.device_id, self.handle_event, dpi=300)
+
+    def stopScan_(self, sender):
+        self.handle.cancel()
+
+    def handle_event(self, event):
+        AppHelper.callAfter(self.update_ui, event)
+
+    def update_ui(self, event):
+        ...  # same branches as the wxPython example
+```
+
+The callbacks of `scan()` (`on_page`, `on_progress`) are the older, blocking
+style, for scripts and tools. Calling `scan()` from a worker thread is the
+simple way to use it on Windows and Linux. **On macOS, `scan()` must be
+called from the main thread** (from another thread it raises `ScanError`),
+and it runs the main run loop while it waits; with `app_events=True` it also
+dispatches the app's pending AppKit events, so a GUI that calls it from the
+main thread stays responsive. Your event handlers then run during the scan
+and must not start another scan or close the window that started it.
+`start_scan` has none of these restrictions, which is why a GUI app should
+prefer it. `list_scanners()` is fine from a worker thread on every platform;
+on macOS it posts the work to the main thread, which must be running its run
+loop. Read [Threading](#threading) below before shipping a macOS app.
 
 ## Using it from C
 
@@ -258,10 +301,12 @@ next to the program).
 ### Thread safety
 
 - `pagescan_list_scanners` and `pagescan_scan` block the calling thread, so
-  never call them from a UI thread. On Windows and Linux, use a worker
-  thread. On macOS, `pagescan_scan` must start on the main thread and only
-  `pagescan_list_scanners` may run on a worker thread (details below).
-  Callbacks run on the thread that called `pagescan_scan`.
+  never call them from a UI thread. For scanning in a GUI app use
+  `pagescan_start_scan`, which returns at once (see below). On Windows and
+  Linux the blocking calls belong on a worker thread. On macOS,
+  `pagescan_scan` must start on the main thread and only
+  `pagescan_list_scanners` may run on a worker thread. Callbacks of
+  `pagescan_scan` run on the thread that called it.
 - A scan stopped by `pagescan_cancel()` or by a callback returning nonzero
   returns `PAGESCAN_STATUS_CANCELLED`, with the finished pages in the
   result.
@@ -284,8 +329,72 @@ next to the program).
   `pagescan_options_set_app_events(options, true)` in a GUI app, and
   `pagescan_list_scanners` may run on any thread. See [Threading](#threading).
 
-A worker-thread pattern for Linux (POSIX threads; use `_beginthreadex` on
-Windows). On macOS, call `pagescan_scan` on the main thread instead:
+### Event-driven scans (GUI apps)
+
+```c
+static void on_event(const PagescanEvent *event, void *user_data) {
+    struct App *app = user_data;
+    switch (pagescan_event_kind(event)) {
+    case PAGESCAN_EVENT_KIND_PROGRESS:
+        /* pagescan_event_progress_kind(event), pagescan_event_progress_value(event) */
+        break;
+    case PAGESCAN_EVENT_KIND_PAGE: {
+        /* Borrowed: copy now, or keep it with pagescan_page_clone(). */
+        const PagescanPage *page = pagescan_event_page(event);
+        queue_page_for_ui(app, pagescan_event_page_number(event), pagescan_page_clone(page));
+        break;
+    }
+    case PAGESCAN_EVENT_KIND_DONE: {
+        PagescanStatus status = pagescan_event_status(event);
+        if (status == PAGESCAN_STATUS_CANCELLED) {
+            /* The user pressed Stop: not an error. */
+        } else if (status != PAGESCAN_STATUS_OK) {
+            queue_error_for_ui(app, pagescan_event_message(event)); /* copy the text */
+        }
+        queue_done_for_ui(app, pagescan_event_delivered(event));
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+PagescanScan *scan = NULL;
+PagescanStatus status = pagescan_start_scan(options, on_event, app, &scan);
+/* Returns at once. The Stop button calls pagescan_scan_cancel(scan). */
+```
+
+- `pagescan_start_scan(options, on_event, user_data, &scan)` does not block,
+  so a UI thread may call it. `options` may be freed once it returns. Pages
+  are delivered, not kept. `on_event` and `&scan` are required.
+- **Callback thread.** On Windows and Linux, a thread the library starts for
+  the scan. On macOS, the main thread, from its run loop (which the app is
+  already running), so the callback and the app share one thread and nothing
+  special keeps the windows responding. Never assume the caller's thread, and
+  expect a callback before `pagescan_start_scan` returns. Events come one at
+  a time, in order; the last is always `PAGESCAN_EVENT_KIND_DONE`, once.
+- **Lifetime.** The event, the page and the message are valid only inside the
+  callback. `user_data` must stay valid until the callback for the Done event
+  has returned. `pagescan_scan_free(scan)` only releases the handle: the scan
+  goes on and still calls back, so cancel first if you are tearing down.
+  Never free a handle from its own callback, and never call
+  `pagescan_scan_wait` from it.
+- **Cancel.** `pagescan_scan_cancel(scan)` (or `pagescan_event_scan(event)`
+  inside a callback) reaches that scan only, from any thread. It ends with
+  `PAGESCAN_STATUS_CANCELLED` in the Done event.
+- **One scan at a time**, on every platform: while one runs,
+  `pagescan_start_scan` fails at once with `PAGESCAN_STATUS_ERROR`, no
+  callback made. Later failures (unknown device, scanner not answering) arrive
+  in the Done event.
+- `pagescan_scan_wait(scan)` blocks until the Done callback has returned
+  (for a worker thread or a test; on macOS' main thread it runs the run loop
+  while it waits). `pagescan_scan_is_done(scan)` polls.
+- A panic inside the library or the callback never crosses the boundary; the
+  callback must not unwind.
+
+Blocking pattern for Linux and Windows (POSIX threads; use `_beginthreadex`
+on Windows). On macOS, call `pagescan_scan` on the main thread instead, or
+better, use `pagescan_start_scan`:
 
 ```c
 #include <pthread.h>
@@ -369,16 +478,27 @@ saying an earlier scan is still waiting for the driver.
 
 ### Threading
 
-Only one scan runs at a time on every platform: a second [`scan`] while one
-runs returns an error at once (on Windows and Linux; macOS also refuses a
-scan during a scanner search), so `cancel()` always reaches the scan it was
-meant for.
+`start_scan(&options, on_event)` returns a `ScanHandle` at once and reports
+`ScanEvent::Progress`, `ScanEvent::Page` and one `ScanEvent::Done` to
+`on_event(&handle, event)`, which must be `Send + 'static`. The callback runs
+on a thread the library starts (Windows, Linux) or on the main thread from
+its run loop (macOS, which must be running, as any AppKit app's is).
+`ScanHandle::cancel` stops that scan only; `Done` carries the outcome, with an
+error of kind `ErrorKind::Cancelled` for a scan that was stopped. The
+blocking `scan` and `scan_with_pages` below are the older way, for programs
+with no event loop of their own.
+
+Only one scan runs at a time on every platform: a second [`start_scan`] or
+[`scan`] while one runs returns an error at once (macOS also refuses a scan
+during a scanner search), so a cancel always reaches the scan it was meant
+for.
 
 On Windows the library runs each operation on its own thread
 with its own COM apartment, so you can call it from any thread. On macOS,
-call `scan` **from the main thread**. ImageCaptureCore delivers its
-callbacks there, with no way to choose another thread, and the library runs
-the main run loop while it waits. Calling `scan` from another thread
+call the blocking `scan` **from the main thread**. ImageCaptureCore delivers
+its callbacks there, with no way to choose another thread; `scan` runs the
+main run loop while it waits, and `start_scan` is driven by the app's own run
+loop instead. Calling `scan` from another thread
 returns an error. `list_scanners` may be called from any thread: off the
 main thread it posts the work to the main thread and waits, so the main
 thread must be running its run loop (any AppKit app does). If the main
@@ -446,6 +566,24 @@ pages to the calling thread one at a time. `cancel()` may be called from
 any thread: it sets a flag that the scan thread checks between reads (it
 then calls `sane_cancel` itself); `sane_cancel` is called from another
 thread only if the scan has not stopped 5 seconds later.
+
+**Empty document feeder (Windows, network scanners).** The Windows eSCL
+driver does not notice an empty feeder: it scans the flatbed and reports
+success. So before a feeder scan on Windows, pagescan asks the printer itself,
+with one plain HTTP GET to its eSCL `ScannerStatus` page (a printer on the
+local network only: a private, link-local or loopback IP address, found from
+the eSCL driver's own record), and refuses an empty feeder (`FeederEmpty`,
+`code="feeder_empty"`, `PAGESCAN_STATUS_FEEDER_EMPTY`) or a jam
+(`FeederJam`, `"feeder_jam"`, `PAGESCAN_STATUS_FEEDER_JAM`). This is best
+effort: a scanner without that page, one that does not answer, or any other
+platform behaves as before, so an empty feeder there can still scan the
+flatbed or end in the driver's own error. Do not rely on it for USB scanners.
+The printer's address is the one the Windows driver recorded; if the printer
+has moved and another eSCL device now holds that address, the answer may be
+for the wrong device. On a WIA 1.0 feeder job (the fallback) an eSCL class
+driver that falls back to the flatbed after the last sheet ends the job at a
+repeated or second blank page, and a job that stops while the printer still
+reports paper in the feeder is an error, not a complete scan.
 
 **macOS: source IDs.** On macOS, source IDs are always `flatbed` and
 `feeder`.

@@ -23,12 +23,22 @@ pub(crate) struct ImagingDevice {
     instance: String,
     driver: Option<String>,
     container: Option<String>,
+    /// The eSCL root URL the eSCL class driver recorded for the scanner
+    /// (`https://192.168.50.93:443/eSCL`), when it did.
+    escl_root: Option<String>,
+}
+
+impl ImagingDevice {
+    pub(crate) fn instance_id(&self) -> String {
+        self.instance.clone()
+    }
 }
 
 /// What a WIA device ID resolves to.
 pub(crate) struct Facts {
     pub(crate) container: Option<String>,
     pub(crate) escl: bool,
+    pub(crate) escl_root: Option<String>,
 }
 
 fn is_escl_instance(instance: &str) -> bool {
@@ -47,6 +57,7 @@ pub(crate) fn facts(devices: &[ImagingDevice], wia_id: &str) -> Facts {
     });
     Facts {
         container: found.and_then(|d| d.container.clone()),
+        escl_root: found.and_then(|d| d.escl_root.clone()),
         escl: is_escl_instance(found.map_or(wia_id, |d| &d.instance)),
     }
 }
@@ -119,9 +130,36 @@ pub(crate) fn imaging_devices() -> Vec<ImagingDevice> {
             instance: wide_text(&instance),
             driver,
             container: container_id(&set, &data),
+            escl_root: string_property(&set, &data, ESCL_ROOT),
         });
     }
     result
+}
+
+/// Where the eSCL class driver records a scanner's eSCL root URL (a property
+/// of its own, not a documented DEVPKEY): fmtid 48C26F43-..., id 2.
+const ESCL_ROOT: DEVPROPKEY = DEVPROPKEY {
+    fmtid: GUID::from_u128(0x48C26F43_6BD1_4A86_AA1D_543FCFD4BD95),
+    pid: 2,
+};
+
+/// A string-valued device property, if the device has it.
+fn string_property(set: &DeviceSet, data: &SP_DEVINFO_DATA, key: DEVPROPKEY) -> Option<String> {
+    let mut kind = DEVPROPTYPE::default();
+    let mut buffer = [0u8; 1024];
+    unsafe { SetupDiGetDevicePropertyW(set.0, data, &key, &mut kind, Some(&mut buffer), None, 0) }
+        .ok()?;
+    if kind != DEVPROP_TYPE_STRING {
+        return None;
+    }
+    let wide: Vec<u16> = buffer
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
+    let text = wide_text(&wide);
+    (!text.is_empty()).then_some(text)
 }
 
 fn container_id(set: &DeviceSet, data: &SP_DEVINFO_DATA) -> Option<String> {
@@ -158,11 +196,13 @@ mod tests {
                 instance: "SWD\\ESCL\\3EBF34D4".into(),
                 driver: Some("{6bdd1fc6-810f-11d0-bec7-08002be2092f}\\0000".into()),
                 container: Some("box".into()),
+                escl_root: None,
             },
             ImagingDevice {
                 instance: "SWD\\DAFWSDPROVIDER\\URN:UUID:3EBF34D4/SCANSERVICE".into(),
                 driver: Some("{6bdd1fc6-810f-11d0-bec7-08002be2092f}\\0001".into()),
                 container: Some("box".into()),
+                escl_root: None,
             },
         ];
         let escl = facts(&devices, "SWD\\Escl\\3ebf34d4");

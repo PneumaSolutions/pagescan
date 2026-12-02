@@ -226,12 +226,38 @@ fn transfer_page(transfer: &IWiaDataTransfer, callback: &IWiaDataCallback) -> Re
     bytes
 }
 
+/// The feeder's "document handling select" value. Most drivers take FEEDER
+/// plus DUPLEX for two sides; the HP eSCL driver lists DUPLEX alone and
+/// rejects the sum with E_INVALIDARG, so the driver's own list decides.
+fn feeder_select(root: &IWiaPropertyStorage, duplex: bool) -> u32 {
+    let wanted: &[u32] = if duplex {
+        &[FEEDER | DUPLEX, DUPLEX]
+    } else {
+        &[FEEDER]
+    };
+    if let Ok(Some((false, values))) = super::allowed(root, WIA_DPS_DOCUMENT_HANDLING_SELECT)
+        && let Some(found) = wanted.iter().find(|w| values.contains(&(**w as i32)))
+    {
+        return *found;
+    }
+    wanted[0]
+}
+
 pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> Result<()> {
     super::debug("scanning through WIA 1.0");
     let root = open(&options.device)?;
     let root_storage: IWiaPropertyStorage = root.cast()?;
     let sources = sources_of(&root)?;
     let chosen = match &options.source {
+        SourceChoice::Auto if options.duplex => sources
+            .iter()
+            .find(|s| s.source.kind == SourceKind::Feeder && s.source.duplex)
+            .or_else(|| {
+                sources
+                    .iter()
+                    .find(|s| s.source.kind == SourceKind::Flatbed)
+            })
+            .or_else(|| sources.first()),
         SourceChoice::Auto => sources
             .iter()
             .find(|s| s.source.kind == SourceKind::Flatbed)
@@ -251,9 +277,21 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
         ));
     }
     let feeder = chosen.source.kind == SourceKind::Feeder;
+    // A source that only turned out to be the feeder now: ask the printer.
+    if feeder
+        && !super::wants_feeder(options)
+        && let Err(refusal) = super::check_feeder(&options.device)
+    {
+        let mut state = state.lock().map_err(|e| error(e.to_string()))?;
+        state.failure.get_or_insert(refusal.message.clone());
+        return Err(Error::new(
+            super::feeder_marker(refusal.kind),
+            refusal.message,
+        ));
+    }
     let storage: IWiaPropertyStorage = chosen.item.cast()?;
     let select = if feeder {
-        FEEDER | if options.duplex { DUPLEX } else { 0 }
+        feeder_select(&root_storage, options.duplex)
     } else {
         FLATBED
     };
@@ -282,10 +320,9 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
             "sides",
         )?;
     }
-    if feeder {
-        // 0 = every page in the feeder; one transfer per page below.
-        let _ = write_number(&root_storage, WIA_DPS_PAGES, 0);
-    }
+    // The page count is left alone: one transfer is made per page below, and
+    // the eSCL class driver rejects "0 = every page" with E_INVALIDARG on the
+    // first transfer.
     write_number(&storage, WIA_IPA_TYMED, TYMED_FILE.0)?;
     configure_image(&storage, options)?;
     let transfer: IWiaDataTransfer = chosen.item.cast()?;
@@ -293,6 +330,9 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
         state: state.clone(),
     }
     .into();
+    // Only for the eSCL class driver, which scans the flatbed when the
+    // feeder is empty instead of saying so.
+    let mut guard = super::is_escl(&options.device).then(crate::common::feedguard::FeedGuard::new);
     loop {
         // A cancel, timeout or abandon while waiting for room in the caller's queue must not start another sheet:
         // the driver can feed one before its first callback could refuse it.
@@ -312,8 +352,8 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
             match &result {
                 Err(e) if e.code() == HTTP_SERVICE_UNAVAILABLE && attempt < 5 => {
                     attempt += 1;
-                    std::thread::sleep(std::time::Duration::from_secs(3));
-                    if stopped(&*state.lock().map_err(|e| error(e.to_string()))?).is_some() {
+                    // In short steps, so a cancel is not kept waiting.
+                    if !super::wait_unless_stopped(state, std::time::Duration::from_secs(3)) {
                         break result;
                     }
                 }
@@ -344,6 +384,22 @@ pub(crate) fn scan(options: &ScanOptions, state: &Arc<Mutex<CaptureState>>) -> R
             }
         };
         drop(bytes);
+        // A driver that cannot say its feeder is empty scans the flatbed
+        // instead: blank pages, or the same page again. End the feed there.
+        if let Some(guard) = guard.as_mut()
+            && feeder
+            && !guard.accept(&page)
+        {
+            // Normally the end of the job: the paper ran out and the driver
+            // went on to the flatbed. If the printer still reports paper in
+            // the feeder, the job was cut short, which must not look complete.
+            if super::feeder_still_loaded(&options.device) {
+                return Err(error(
+                    "The scan stopped early: the scanner still reports paper in the feeder, but sent a blank or repeated page.",
+                ));
+            }
+            return Ok(());
+        }
         add_page(&mut *state.lock().map_err(|e| error(e.to_string()))?, page)?;
         if !feeder {
             return Ok(());

@@ -316,6 +316,33 @@ fn parse_source(source: &str) -> core::SourceChoice {
     }
 }
 
+fn build_options(
+    device: String,
+    source: &str,
+    dpi: u32,
+    color: &str,
+    duplex: bool,
+    timeout: f64,
+    app_events: bool,
+) -> PyResult<core::ScanOptions> {
+    let mut options = core::ScanOptions::new(device);
+    options.source = parse_source(source);
+    options.dpi = dpi;
+    options.color = match color {
+        "color" => core::ColorMode::Color,
+        "gray" | "grey" => core::ColorMode::Gray,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "color must be \"color\" or \"gray\", not {other:?}"
+            )));
+        }
+    };
+    options.duplex = duplex;
+    options.timeout = parse_timeout(timeout)?;
+    options.app_events = app_events;
+    Ok(options)
+}
+
 fn parse_timeout(seconds: f64) -> PyResult<Duration> {
     if seconds.is_finite() && seconds > 0.0 && seconds <= MAXIMUM_TIMEOUT_SECONDS {
         Ok(Duration::from_secs_f64(seconds))
@@ -364,21 +391,7 @@ fn scan(
     on_page: Option<Py<PyAny>>,
     on_progress: Option<Py<PyAny>>,
 ) -> PyResult<ScanResult> {
-    let mut options = core::ScanOptions::new(device);
-    options.source = parse_source(source);
-    options.dpi = dpi;
-    options.color = match color {
-        "color" => core::ColorMode::Color,
-        "gray" | "grey" => core::ColorMode::Gray,
-        other => {
-            return Err(PyValueError::new_err(format!(
-                "color must be \"color\" or \"gray\", not {other:?}"
-            )));
-        }
-    };
-    options.duplex = duplex;
-    options.timeout = parse_timeout(timeout)?;
-    options.app_events = app_events;
+    let options = build_options(device, source, dpi, color, duplex, timeout, app_events)?;
     for (name, callback) in [("on_page", &on_page), ("on_progress", &on_progress)] {
         if let Some(callback) = callback
             && !callback.bind(py).is_callable()
@@ -498,6 +511,266 @@ fn save(
         })
 }
 
+/// A scan started with `start_scan`. Cheap to pass around; any thread may use it.
+/// Dropping it does not stop the scan.
+#[pyclass(frozen, module = "pagescan")]
+#[derive(Clone)]
+struct ScanHandle {
+    handle: core::ScanHandle,
+}
+
+#[pymethods]
+impl ScanHandle {
+    /// Stop this scan, and only this scan. Does not block, and does nothing
+    /// once the scan has ended. The scan then ends with a `done` event whose
+    /// `error.code` is `"cancelled"`.
+    fn cancel(&self) {
+        self.handle.cancel();
+    }
+
+    /// Whether the scan has ended and its `done` event has been handled.
+    #[getter]
+    fn done(&self) -> bool {
+        self.handle.is_done()
+    }
+
+    /// Wait for the scan to end (its `done` callback has returned), for at
+    /// most `timeout` seconds (forever if None). Returns whether it ended.
+    /// Releases the GIL, and Ctrl-C raises KeyboardInterrupt. Never call it
+    /// from `on_event`. Do not wait on a GUI thread.
+    #[pyo3(signature = (timeout = None))]
+    fn wait(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<bool> {
+        let deadline = match timeout {
+            None => None,
+            Some(seconds) if seconds.is_finite() && seconds >= 0.0 => Some(
+                std::time::Instant::now()
+                    + Duration::from_secs_f64(seconds.min(MAXIMUM_TIMEOUT_SECONDS)),
+            ),
+            Some(_) => return Err(PyValueError::new_err("timeout must be 0 or more seconds")),
+        };
+        loop {
+            let slice = match deadline {
+                Some(deadline) => deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(Duration::from_millis(100)),
+                None => Duration::from_millis(100),
+            };
+            if py.detach(|| self.handle.wait_timeout(slice)) {
+                return Ok(true);
+            }
+            py.check_signals()?;
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Ok(false);
+            }
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!("ScanHandle(done={})", self.handle.is_done())
+    }
+}
+
+/// An event of a scan started with `start_scan`.
+#[pyclass(frozen, module = "pagescan")]
+struct ScanEvent {
+    /// `"progress"`, `"page"` or `"done"`.
+    #[pyo3(get)]
+    kind: &'static str,
+    /// The scan this event belongs to; `scan.cancel()` stops it.
+    #[pyo3(get)]
+    scan: ScanHandle,
+    /// For `"progress"`: the `Progress`; otherwise `None`.
+    #[pyo3(get)]
+    progress: Option<Py<Progress>>,
+    /// For `"page"`: the page's 1-based position; for `"done"`, how many
+    /// pages were delivered; otherwise `None`.
+    #[pyo3(get)]
+    number: Option<usize>,
+    /// For `"page"`: the `Page`; otherwise `None`.
+    #[pyo3(get)]
+    page: Option<Py<Page>>,
+    /// For `"done"`: how the scan ended. `None` when it completed; a
+    /// `ScanError` (not raised) otherwise, with `code == "cancelled"` when it
+    /// was stopped on purpose, which is not a failure to report.
+    #[pyo3(get)]
+    error: Option<Py<PyAny>>,
+}
+
+#[pymethods]
+impl ScanEvent {
+    /// For `"done"`: True when the scan completed.
+    #[getter]
+    fn ok(&self) -> bool {
+        self.kind == "done" && self.error.is_none()
+    }
+
+    /// For `"done"`: True when the scan was stopped on purpose.
+    #[getter]
+    fn cancelled(&self, py: Python<'_>) -> bool {
+        self.error.as_ref().is_some_and(|error| {
+            error
+                .bind(py)
+                .getattr("code")
+                .and_then(|code| code.extract::<String>())
+                .is_ok_and(|code| code == "cancelled")
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        format!("ScanEvent({:?})", self.kind)
+    }
+}
+
+/// Start a scan and return its handle at once; `on_event(event)` gets the
+/// scan's events. The arguments are those of `scan()`, except `app_events`,
+/// which is not needed here.
+///
+/// The callback runs with the GIL held, on a thread the library starts
+/// (Windows and Linux) or on the main thread, from its run loop (macOS), so a
+/// GUI app that already runs its loop there needs nothing more. The last
+/// event is always `"done"`. An exception from the callback is reported
+/// through `sys.unraisablehook` and stops the scan, which then ends with an
+/// ordinary error (not a cancel). Only one scan runs at a
+/// time: a second `start_scan` raises `ScanError` at once.
+#[pyfunction]
+#[pyo3(signature = (
+    device,
+    on_event,
+    *,
+    source = "auto",
+    dpi = 300,
+    color = "color",
+    duplex = false,
+    timeout = 900.0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn start_scan(
+    py: Python<'_>,
+    device: String,
+    on_event: Py<PyAny>,
+    source: &str,
+    dpi: u32,
+    color: &str,
+    duplex: bool,
+    timeout: f64,
+) -> PyResult<ScanHandle> {
+    if !on_event.bind(py).is_callable() {
+        return Err(PyTypeError::new_err("on_event must be callable"));
+    }
+    let options = build_options(device, source, dpi, color, duplex, timeout, false)?;
+    // The callback and what it raised belong to the scan's thread; the callback
+    // is dropped there too, with the GIL held, when `done` has been delivered.
+    let mut on_event = Some(on_event);
+    let mut raised: Option<String> = None;
+    let started = py.detach(|| {
+        core::start_scan(&options, move |handle, event| {
+            Python::attach(|py| {
+                let scan = ScanHandle {
+                    handle: handle.clone(),
+                };
+                let last = matches!(event, core::ScanEvent::Done(_));
+                let event = match event {
+                    // A callback that raised did not stop the scan on purpose: its
+                    // end is an ordinary error, not a cancel the program would
+                    // take for the user pressing Stop.
+                    core::ScanEvent::Done(mut outcome) if raised.is_some() => {
+                        let why = raised.take().unwrap_or_default();
+                        outcome.error = Some(core::ScanError::new(format!(
+                            "The scan was stopped because the on_event callback raised an exception: {why}"
+                        )));
+                        core::ScanEvent::Done(outcome)
+                    }
+                    other => other,
+                };
+                if let Some(callback) = &on_event
+                    // After an exception the callback hears nothing more but `done`.
+                    && (raised.is_none() || last)
+                {
+                    let result = make_event(py, scan.clone(), event)
+                        .and_then(|event| callback.call1(py, (event,)));
+                    if let Err(error) = result {
+                        scan.handle.cancel();
+                        if raised.is_none() {
+                            raised = Some(error.to_string());
+                        }
+                        error.write_unraisable(py, Some(callback.bind(py)));
+                    }
+                }
+                if last {
+                    // Dropped here, with the GIL, not at some later call.
+                    drop(on_event.take());
+                }
+            });
+        })
+    });
+    match started {
+        Ok(handle) => {
+            remember_running(&handle);
+            Ok(ScanHandle { handle })
+        }
+        Err(e) => Err(scan_error(py, e, Vec::new(), 0)),
+    }
+}
+
+/// Scans that may still be running, for the exit hook.
+static RUNNING: Mutex<Vec<core::ScanHandle>> = Mutex::new(Vec::new());
+
+fn remember_running(handle: &core::ScanHandle) {
+    let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    running.retain(|h| !h.is_done());
+    if !handle.is_done() {
+        running.push(handle.clone());
+    }
+}
+
+/// Run at interpreter exit: stop any scan still running and wait for it (GIL
+/// released), so its thread does not call into a finalizing interpreter and
+/// the scanner is told to stop.
+#[pyfunction]
+fn _stop_running(py: Python<'_>) {
+    let running = std::mem::take(&mut *RUNNING.lock().unwrap_or_else(|e| e.into_inner()));
+    for handle in &running {
+        handle.cancel();
+    }
+    py.detach(|| {
+        for handle in &running {
+            handle.wait_timeout(Duration::from_secs(10));
+        }
+    });
+}
+
+fn make_event(py: Python<'_>, scan: ScanHandle, event: core::ScanEvent) -> PyResult<ScanEvent> {
+    let plain = |kind| ScanEvent {
+        kind,
+        scan: scan.clone(),
+        progress: None,
+        number: None,
+        page: None,
+        error: None,
+    };
+    Ok(match event {
+        core::ScanEvent::Progress(p) => ScanEvent {
+            progress: Some(Py::new(py, Progress::from(p))?),
+            ..plain("progress")
+        },
+        core::ScanEvent::Page { number, image } => ScanEvent {
+            number: Some(number),
+            page: Some(Py::new(py, Page { image })?),
+            ..plain("page")
+        },
+        core::ScanEvent::Done(outcome) => ScanEvent {
+            number: Some(outcome.delivered),
+            error: outcome.error.map(|e| {
+                scan_error(py, e, Vec::new(), outcome.delivered)
+                    .into_value(py)
+                    .into_any()
+            }),
+            ..plain("done")
+        },
+        _ => plain("unknown"),
+    })
+}
+
 #[pymodule]
 fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Source>()?;
@@ -505,12 +778,16 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Page>()?;
     m.add_class::<Progress>()?;
     m.add_class::<ScanResult>()?;
+    m.add_class::<ScanHandle>()?;
+    m.add_class::<ScanEvent>()?;
     m.add("PagescanError", py.get_type::<PagescanError>())?;
     m.add("ScanError", py.get_type::<ScanError>())?;
     m.add("SaneMissingError", py.get_type::<SaneMissingError>())?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(list_scanners, m)?)?;
     m.add_function(wrap_pyfunction!(scan, m)?)?;
+    m.add_function(wrap_pyfunction!(start_scan, m)?)?;
+    m.add_function(wrap_pyfunction!(_stop_running, m)?)?;
     m.add_function(wrap_pyfunction!(cancel, m)?)?;
     m.add_function(wrap_pyfunction!(stuck_driver_threads, m)?)?;
     m.add_function(wrap_pyfunction!(save, m)?)?;

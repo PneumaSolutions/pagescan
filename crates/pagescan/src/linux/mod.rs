@@ -67,8 +67,13 @@ pub fn cancel() {
 struct ScanFlag(Arc<AtomicBool>);
 
 impl ScanFlag {
+    /// Make `flag`, the scan's own, the one [`cancel`] reaches.
+    #[cfg(test)]
     fn begin() -> Self {
-        let flag = Arc::new(AtomicBool::new(false));
+        Self::adopt(Arc::new(AtomicBool::new(false)))
+    }
+
+    fn adopt(flag: Arc<AtomicBool>) -> Self {
         *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(flag.clone());
         Self(flag)
     }
@@ -588,20 +593,11 @@ enum Message {
 
 pub fn scan(
     options: &ScanOptions,
+    stop: Arc<AtomicBool>,
     mut progress: impl FnMut(Progress),
     on_page: Option<OnPage<'_>>,
 ) -> ScanOutcome {
-    let _slot = match crate::common::busy::ScanSlot::claim() {
-        Ok(slot) => slot,
-        Err(error) => {
-            return ScanOutcome {
-                pages: vec![],
-                delivered: 0,
-                error: Some(error),
-            };
-        }
-    };
-    let flag = ScanFlag::begin();
+    let flag = ScanFlag::adopt(stop);
     let activity = Activity::new(options.timeout);
     let mut pages = Pages::new(on_page).with_activity(activity.clone());
     // No buffer: each message waits for the caller to take it, so while the
