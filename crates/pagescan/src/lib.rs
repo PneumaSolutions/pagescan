@@ -613,6 +613,10 @@ fn mark_cancelled(mut outcome: ScanOutcome) -> ScanOutcome {
 /// when [`scan`] is called, so a cancel reaches the scan most recently started
 /// however early it comes, and a cancel sent between scans reaches neither. A driver that ignores it is given
 /// up on, as described under [`ScanOptions::timeout`].
+///
+/// A cancel sent before [`scan`] has started its scan is lost. A GUI app
+/// that runs [`scan`] on a worker thread can lose a Stop pressed just as the
+/// scan starts: use [`start_scan`] and [`ScanHandle::cancel`] instead.
 pub fn cancel() {
     #[cfg(windows)]
     wia::cancel();

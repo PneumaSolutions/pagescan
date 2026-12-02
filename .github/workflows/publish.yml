@@ -1,0 +1,63 @@
+name: Publish
+
+# Runs when a draft release made by release.yml is published by hand, so a
+# person checks the release before anything reaches PyPI or crates.io.
+# Uploads that release's wheels and sdist to PyPI and publishes the core
+# crate to crates.io, both with trusted publishing (no stored tokens).
+#
+# One-time setup, by an owner of each project:
+# - PyPI: add a trusted publisher for project "pagescan": owner
+#   PneumaSolutions, repository pagescan, workflow publish.yml, environment
+#   pypi.
+# - crates.io: after the first manual `cargo publish -p pagescan`, add a
+#   trusted publisher in the crate's settings: same repository and workflow,
+#   environment crates-io.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  pypi:
+    name: PyPI
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download the release's Python files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
+            --pattern '*.whl' --pattern 'pagescan-*.tar.gz'
+          ls -l dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  crates-io:
+    name: crates.io
+    # 0.1.0 was published by hand, since trusted publishing needs the crate
+    # to exist first.
+    if: github.event.release.tag_name != 'v0.1.0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          persist-credentials: false
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked -p pagescan

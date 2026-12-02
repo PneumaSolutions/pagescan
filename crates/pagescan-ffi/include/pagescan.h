@@ -18,7 +18,9 @@
  *     pagescan_list_scanners() may be called from a worker thread, and the
  *     main thread must then be running its run loop.
  * One scan runs at a time on every platform: a second pagescan_start_scan()
- * or pagescan_scan() fails at once with PAGESCAN_STATUS_ERROR. Callbacks of
+ * or pagescan_scan() fails at once with PAGESCAN_STATUS_ERROR (on macOS, a
+ * pagescan_start_scan() during a scanner search ends in its Done event
+ * instead). Callbacks of
  * pagescan_scan() run on the thread that called it. pagescan_cancel(),
  * pagescan_last_error(), pagescan_version() and
  * pagescan_stuck_driver_threads() are safe from any thread. A handle may move
@@ -388,7 +390,7 @@ void pagescan_scan_wait(const struct PagescanScan *scan);
 // Done event, or cancel first. Never free a handle from its own callback.
 void pagescan_scan_free(struct PagescanScan *scan);
 
-// What kind of event this is. `PAGESCAN_EVENT_UNKNOWN` for NULL.
+// What kind of event this is. `PAGESCAN_EVENT_KIND_UNKNOWN` for NULL.
 enum PagescanEventKind pagescan_event_kind(const struct PagescanEvent *event);
 
 // The scan this event belongs to, for [`pagescan_scan_cancel`] from inside

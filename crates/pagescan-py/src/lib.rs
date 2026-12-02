@@ -664,7 +664,9 @@ fn start_scan(
     let mut raised: Option<String> = None;
     let started = py.detach(|| {
         core::start_scan(&options, move |handle, event| {
-            Python::attach(|py| {
+            // A scan the exit hook gave up waiting for can call back while the
+            // interpreter shuts down; its events are then dropped.
+            let _ = Python::try_attach(|py| {
                 let scan = ScanHandle {
                     handle: handle.clone(),
                 };

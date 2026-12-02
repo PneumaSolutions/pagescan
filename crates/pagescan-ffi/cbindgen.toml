@@ -25,7 +25,9 @@ header = """
  *     pagescan_list_scanners() may be called from a worker thread, and the
  *     main thread must then be running its run loop.
  * One scan runs at a time on every platform: a second pagescan_start_scan()
- * or pagescan_scan() fails at once with PAGESCAN_STATUS_ERROR. Callbacks of
+ * or pagescan_scan() fails at once with PAGESCAN_STATUS_ERROR (on macOS, a
+ * pagescan_start_scan() during a scanner search ends in its Done event
+ * instead). Callbacks of
  * pagescan_scan() run on the thread that called it. pagescan_cancel(),
  * pagescan_last_error(), pagescan_version() and
  * pagescan_stuck_driver_threads() are safe from any thread. A handle may move

@@ -8,6 +8,19 @@ uses [Semantic Versioning](https://semver.org/).
 
 First public release.
 
+### Publishing, and fixes for apps that embed it
+
+- The core crate is published to crates.io as `pagescan`, and the Python
+  package to PyPI as `pagescan`. Publishing a GitHub release runs
+  `publish.yml`, which uploads that release's wheels and sdist to PyPI and
+  publishes the crate, both with trusted publishing.
+- C: `pagescan_start_scan` now writes `*out_scan` before the first event is
+  delivered, so a Done handler may free the memory `out_scan` points into.
+- Python: a `start_scan` callback that comes while the interpreter shuts
+  down is dropped instead of calling into it.
+- Docs: calling the C API from C# (P/Invoke), and why a GUI app should use
+  `start_scan` rather than cancel a blocking `scan` from another thread.
+
 ### Python and C bindings; the command-line tool is gone
 
 - **Removed the `pagescan` command-line tool** (the binary target, its JSON

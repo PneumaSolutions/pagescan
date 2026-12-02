@@ -43,6 +43,7 @@ use std::{
     ffi::{CStr, CString, c_char, c_void},
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
+    sync::{Arc, Condvar, Mutex},
     time::Duration,
 };
 
@@ -1111,7 +1112,22 @@ pub unsafe extern "C" fn pagescan_start_scan(
             return fail(PagescanStatus::InvalidArgument, "options is NULL.");
         };
         let user_data = SendPointer(user_data);
+        // Every platform delivers events from another thread or a later turn
+        // of the run loop, so the first one can come before `*out_scan` is
+        // written. It waits, so a Done handler that frees the memory
+        // `out_scan` points into cannot race that write.
+        let out_scan_written = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate = out_scan_written.clone();
+        let mut gate_open = false;
         let started = core::start_scan(&options.options, move |handle, event| {
+            if !gate_open {
+                let (written, changed) = &*gate;
+                let mut written = written.lock().unwrap_or_else(|e| e.into_inner());
+                while !*written {
+                    written = changed.wait(written).unwrap_or_else(|e| e.into_inner());
+                }
+                gate_open = true;
+            }
             let user_data = &user_data;
             let body = match event {
                 core::ScanEvent::Progress(p) => EventBody::Progress(p),
@@ -1150,14 +1166,18 @@ pub unsafe extern "C" fn pagescan_start_scan(
                 unsafe { callback(&raw const event, user_data.0) };
             });
         });
-        match started {
+        let status = match started {
             Ok(handle) => {
                 // SAFETY: writable, checked above.
                 unsafe { *out_scan = Box::into_raw(Box::new(PagescanScan { handle })) };
                 PagescanStatus::Ok
             }
             Err(e) => scan_failure(&e),
-        }
+        };
+        let (written, changed) = &*out_scan_written;
+        *written.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        changed.notify_all();
+        status
     })
 }
 
@@ -1213,7 +1233,7 @@ pub unsafe extern "C" fn pagescan_scan_free(scan: *mut PagescanScan) {
     });
 }
 
-/// What kind of event this is. `PAGESCAN_EVENT_UNKNOWN` for NULL.
+/// What kind of event this is. `PAGESCAN_EVENT_KIND_UNKNOWN` for NULL.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pagescan_event_kind(event: *const PagescanEvent) -> PagescanEventKind {
     guard(PagescanEventKind::Unknown, || {
@@ -1467,6 +1487,51 @@ mod tests {
             pagescan_buffer_free(buffer);
             pagescan_page_free(copy);
         }
+    }
+
+    /// The callback reads the handle `pagescan_start_scan` stored, as a C
+    /// host whose `user_data` holds `out_scan` would.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn out_scan_is_written_before_the_first_event() {
+        struct Host {
+            scan: *mut PagescanScan,
+            saw_handle: std::sync::atomic::AtomicBool,
+        }
+        unsafe extern "C" fn on_event(_: *const PagescanEvent, user_data: *mut c_void) {
+            // SAFETY: the test's `Host`, alive until Done has returned.
+            let host = unsafe { &*user_data.cast::<Host>() };
+            if !host.scan.is_null() {
+                host.saw_handle
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let mut host = Host {
+            scan: ptr::null_mut(),
+            saw_handle: std::sync::atomic::AtomicBool::new(false),
+        };
+        let device = CString::new("no such scanner").expect("no NUL");
+        let mut options = ptr::null_mut();
+        // SAFETY: valid pointers throughout; `host` outlives the scan, which
+        // is waited for before it goes.
+        unsafe {
+            assert_eq!(
+                pagescan_options_new(device.as_ptr(), &mut options),
+                PagescanStatus::Ok
+            );
+            let host_ptr = &raw mut host;
+            let status = pagescan_start_scan(
+                options,
+                Some(on_event),
+                host_ptr.cast(),
+                &raw mut (*host_ptr).scan,
+            );
+            pagescan_options_free(options);
+            assert_eq!(status, PagescanStatus::Ok);
+            pagescan_scan_wait(host.scan);
+            pagescan_scan_free(host.scan);
+        }
+        assert!(host.saw_handle.load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[test]
