@@ -11,10 +11,11 @@ First public release.
 ### Publishing, and fixes for apps that embed it
 
 - The core crate is published to crates.io as `pagescan`, and the Python
-  package to PyPI as `pagescan`. Pushing a version tag runs `release.yml`,
-  which checks the tag against the crate versions, builds everything, and
-  then publishes the crate, the wheels and sdist, and a GitHub release with
-  the C libraries. The registries are reached by trusted publishing.
+  package to PyPI as `pneuma-pagescan` (still imported as `pagescan`).
+  Pushing a version tag runs `release.yml`, which checks the tag against the
+  crate versions, builds everything, and then publishes the crate, the wheels
+  and sdist, and a GitHub release with the C libraries. The registries are
+  reached by trusted publishing.
 - The Python wheel and sdist now carry `THIRD-PARTY-LICENSES.html`, the
   licenses of the Rust libraries compiled into them, and the list now covers
   the Linux dependencies too.
