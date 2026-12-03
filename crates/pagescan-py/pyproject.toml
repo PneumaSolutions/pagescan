@@ -3,7 +3,7 @@ requires = ["maturin>=1.9,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "pagescan"
+name = "pneuma-pagescan"
 dynamic = ["version"]
 description = "Scan pages from flatbed and feeder scanners on Windows (WIA), macOS (ImageCaptureCore) and Linux (SANE)"
 readme = "README.md"

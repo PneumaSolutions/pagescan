@@ -51,8 +51,10 @@ reports with your scanner model are very welcome.
 **Python 3.9 or newer:**
 
 ```
-pip install pagescan
+pip install pneuma-pagescan
 ```
+
+The package is imported as `pagescan` (`import pagescan`).
 
 There is one wheel per platform (Windows x64, macOS universal2, Linux
 x86_64). They are abi3 wheels, so each serves every Python version. On
