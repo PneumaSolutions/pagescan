@@ -39,7 +39,7 @@ windows = { version = "0.62", features = [
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # SANE is loaded at run time, so there is no build-time dependency on it.
-libloading = "0.8"
+libloading = "0.9"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Private (0700), randomly named temp folder for scanned pages.
