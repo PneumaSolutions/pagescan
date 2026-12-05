@@ -24,7 +24,7 @@ serde = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-core = "0.62"
+windows-core = "0.101"
 windows = { version = "0.62", features = [
     "Win32_Devices_ImageAcquisition",
     "Win32_Devices_DeviceAndDriverInstallation",
