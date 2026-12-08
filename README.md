@@ -57,7 +57,7 @@ pip install pneuma-pagescan
 The package is imported as `pagescan` (`import pagescan`).
 
 There is one wheel per platform (Windows x64, macOS universal2, Linux
-x86_64). They are abi3 wheels, so each serves every Python version. On
+x86_64 and aarch64, the last of which runs on a Raspberry Pi 4 or 5). They are abi3 wheels, so each serves every Python version. On
 other platforms pip builds from source, which needs Rust 1.88 or newer. To
 build a wheel yourself:
 
