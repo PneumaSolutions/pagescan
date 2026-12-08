@@ -87,6 +87,9 @@ typedef enum PagescanStatus {
   PAGESCAN_STATUS_FEEDER_EMPTY = 6,
   // A feeder scan was refused because the scanner reports a paper jam.
   PAGESCAN_STATUS_FEEDER_JAM = 7,
+  // No scanner has this ID: it is off, asleep, not found yet, or its ID
+  // changed. List scanners again and pick it under its new ID.
+  PAGESCAN_STATUS_NOT_FOUND = 8,
 } PagescanStatus;
 
 // What a progress callback is reporting.

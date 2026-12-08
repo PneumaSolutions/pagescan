@@ -133,7 +133,7 @@ fn an_unknown_device_is_an_error_not_a_hang() {
     options.device = "test:99".into();
     let outcome = crate::scan(&options, |_| {});
     assert!(outcome.pages.is_empty());
-    assert!(outcome.error.is_some());
+    assert_eq!(outcome.error.unwrap().kind, crate::ErrorKind::NotFound);
 }
 
 #[test]

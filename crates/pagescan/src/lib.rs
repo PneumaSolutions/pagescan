@@ -257,6 +257,12 @@ pub enum ErrorKind {
     /// A scan from the document feeder was refused because the scanner
     /// reports a paper jam in it.
     FeederJam,
+    /// No scanner has the ID asked for. A scanner that is off, asleep or not
+    /// yet found on the network ends this way, and so does one whose ID has
+    /// changed: SANE's network backends number scanners in the order they
+    /// are found, and a USB address changes after a replug. Listing scanners
+    /// again and picking the same one under its new ID is the way back.
+    NotFound,
 }
 
 impl ErrorKind {
@@ -269,6 +275,7 @@ impl ErrorKind {
             Self::Cancelled => Some("cancelled"),
             Self::FeederEmpty => Some("feeder_empty"),
             Self::FeederJam => Some("feeder_jam"),
+            Self::NotFound => Some("not_found"),
         }
     }
 }
@@ -649,6 +656,7 @@ mod tests {
         assert_eq!(ErrorKind::Cancelled.code(), Some("cancelled"));
         assert_eq!(ErrorKind::FeederEmpty.code(), Some("feeder_empty"));
         assert_eq!(ErrorKind::FeederJam.code(), Some("feeder_jam"));
+        assert_eq!(ErrorKind::NotFound.code(), Some("not_found"));
         assert_eq!(ScanError::new("x").kind, ErrorKind::Other);
         assert_eq!(
             ScanError::new("x").with_kind(ErrorKind::SaneMissing).kind,

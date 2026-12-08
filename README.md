@@ -130,7 +130,7 @@ The whole API is in [the type stubs](https://github.com/PneumaSolutions/pagescan
 
 **Errors** are Python exceptions. `ScanError` (a `PagescanError`) is a
 scanner or driver error, and its message is written to be read aloud. It
-also has `hresult` (Windows), `code` (`"sane_missing"`, `"cancelled"`, `"feeder_empty"`, `"feeder_jam"` or `None`), and
+also has `hresult` (Windows), `code` (`"sane_missing"`, `"cancelled"`, `"feeder_empty"`, `"feeder_jam"`, `"not_found"` or `None`), and
 `pages` and `delivered`: what was scanned before the error, so a feeder jam
 on page 5 still gives you pages 1 to 4. `SaneMissingError` is a `ScanError`.
 A cancelled scan also ends with a `ScanError` whose `code` is `"cancelled"`

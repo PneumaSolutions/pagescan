@@ -1209,6 +1209,8 @@ fn kind_of(code: u32) -> crate::ErrorKind {
     match code {
         0x80210003 | FEEDER_EMPTY_MARKER => crate::ErrorKind::FeederEmpty,
         0x80210002 | FEEDER_JAM_MARKER => crate::ErrorKind::FeederJam,
+        // WIA_S_NO_DEVICE_AVAILABLE, explained as `NOT_FOUND`.
+        0x80210015 => crate::ErrorKind::NotFound,
         _ => crate::ErrorKind::Other,
     }
 }

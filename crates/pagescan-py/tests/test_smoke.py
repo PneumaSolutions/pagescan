@@ -170,8 +170,9 @@ def test_gil_is_released_while_scanning():
 
 @needs_sane
 def test_unknown_device_is_a_scan_error():
-    with pytest.raises(pagescan.ScanError):
+    with pytest.raises(pagescan.ScanError) as info:
         pagescan.scan("test:does-not-exist", dpi=75)
+    assert info.value.code == "not_found"
 
 
 @pytest.mark.skipif(
