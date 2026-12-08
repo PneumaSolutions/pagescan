@@ -40,9 +40,9 @@
  * time to catch a header and a library that do not match. */
 #define PAGESCAN_VERSION_MAJOR 0
 #define PAGESCAN_VERSION_MINOR 1
-#define PAGESCAN_VERSION_PATCH 0
-#define PAGESCAN_VERSION_STRING "0.1.0"
-#define PAGESCAN_VERSION_NUMBER ((0u << 16) | (1u << 8) | 0u)
+#define PAGESCAN_VERSION_PATCH 1
+#define PAGESCAN_VERSION_STRING "0.1.1"
+#define PAGESCAN_VERSION_NUMBER ((0u << 16) | (1u << 8) | 1u)
 
 // Source kinds: [`pagescan_options_set_source`] and
 // [`pagescan_devices_source_kind`].

@@ -1,6 +1,6 @@
 [package]
 name = "pagescan-ffi"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -22,7 +22,7 @@ doc = false
 cbindgen = { version = "0.29", default-features = false }
 
 [dependencies]
-pagescan_core = { package = "pagescan", path = "../pagescan", version = "0.1.0" }
+pagescan_core = { package = "pagescan", path = "../pagescan", version = "0.1.1" }
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [lints.rust]

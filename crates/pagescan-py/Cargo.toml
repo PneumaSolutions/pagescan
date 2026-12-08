@@ -1,6 +1,6 @@
 [package]
 name = "pagescan-py"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -18,7 +18,7 @@ crate-type = ["cdylib"]
 pyo3-build-config = "0.30"
 
 [dependencies]
-pagescan_core = { package = "pagescan", path = "../pagescan", version = "0.1.0" }
+pagescan_core = { package = "pagescan", path = "../pagescan", version = "0.1.1" }
 # abi3: one wheel per platform serves every Python from 3.9 on.
 pyo3 = { version = "0.30", features = ["extension-module", "abi3-py39"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
