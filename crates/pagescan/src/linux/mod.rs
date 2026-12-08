@@ -2,8 +2,9 @@
 //! rules). Works with any SANE backend, including sane-airscan for network
 //! (eSCL/WSD) scanners and the `test` backend used in CI.
 //!
-//! SANE is not reentrant, so every operation holds [`OPERATION`] from
-//! `sane_init` to `sane_exit`. Listing runs on the calling thread. A scan
+//! SANE is not reentrant, so every operation holds [`OPERATION`] while it
+//! uses SANE, which is started once and never stopped (see [`Session`]).
+//! Listing runs on a thread of its own (see [`devices`]). A scan
 //! runs on a thread of its own, which hands pages to the calling thread one
 //! at a time (it waits while the caller is still busy with the last one), so
 //! a backend blocked in `sane_start` or `sane_read` cannot hold the caller
@@ -130,7 +131,22 @@ fn lock_within(
     }
 }
 
-/// `sane_init` for the length of one operation; `sane_exit` on drop.
+/// Whether `sane_init` has succeeded. Read and written only while holding
+/// [`OPERATION`].
+static INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+/// One operation's hold on SANE: the operation lock, with SANE started.
+///
+/// SANE is started once, by the first operation, and never stopped: there is
+/// no `sane_exit`. It unloads the backends libsane loaded, and with them
+/// libraries they brought in, such as curl, Kerberos and NSS. Some of those
+/// leave cleanup behind on the thread that used them, which runs when that
+/// thread ends, after their code is gone, so listing scanners crashed with a
+/// segmentation fault on most desktops (issue #18). Keeping the backends
+/// loaded instead is no answer: a backend started again without being loaded
+/// again finds its old state and can crash in `sane_init`. Front ends such as
+/// GNOME's Document Scanner likewise start SANE once and list again with
+/// `sane_get_devices`, which most backends answer by looking again.
 struct Session<'a> {
     api: &'a Api,
     _guard: std::sync::MutexGuard<'static, ()>,
@@ -139,25 +155,20 @@ struct Session<'a> {
 impl<'a> Session<'a> {
     fn start(api: &'a Api) -> Result<Self, ScanError> {
         let guard = lock_operation()?;
-        let mut version: SANE_Int = 0;
-        // SAFETY: no authorization callback; SANE stores nothing of ours.
-        let status = unsafe { (api.init)(&mut version, None) };
-        if status != ffi::STATUS_GOOD {
-            return Err(ScanError::new(format!(
-                "SANE could not start: {}",
-                ffi::explain(status)
-            )));
+        if !INITIALIZED.load(Ordering::Acquire) {
+            let mut version: SANE_Int = 0;
+            // SAFETY: no authorization callback; SANE stores nothing of ours.
+            let status = unsafe { (api.init)(&mut version, None) };
+            if status != ffi::STATUS_GOOD {
+                return Err(ScanError::new(format!(
+                    "SANE could not start: {}",
+                    ffi::explain(status)
+                )));
+            }
+            crate::debug(&format!("SANE version code {version:#x}"));
+            INITIALIZED.store(true, Ordering::Release);
         }
-        crate::debug(&format!("SANE version code {version:#x}"));
         Ok(Self { api, _guard: guard })
-    }
-}
-
-impl Drop for Session<'_> {
-    fn drop(&mut self) {
-        // SAFETY: every handle opened in this session is closed first
-        // (`Handle` borrows the session).
-        unsafe { (self.api.exit)() };
     }
 }
 

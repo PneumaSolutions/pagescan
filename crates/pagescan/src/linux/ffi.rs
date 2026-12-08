@@ -7,8 +7,10 @@
 //!
 //! Safety rules, kept by every caller in this module's parent:
 //! * The library is loaded once and never unloaded ([`api`] keeps it in a
-//!   static), because backends such as sane-airscan start threads that can
-//!   outlive `sane_exit`, and unloading their code under them would crash.
+//!   static), and `sane_exit` is never called (see `Session` in the parent),
+//!   because backends such as sane-airscan start threads, and the libraries
+//!   backends use leave cleanup on threads, that would run after their code
+//!   was unloaded and crash.
 //! * Every SANE call except `sane_cancel` is made while holding
 //!   [`super::OPERATION`], so calls are never concurrent. `sane_cancel` is
 //!   documented by the SANE standard as safe to call asynchronously.
@@ -117,7 +119,6 @@ type AuthCallback = Option<unsafe extern "C" fn(*const c_char, *mut c_char, *mut
 pub struct Api {
     _library: libloading::Library,
     pub init: unsafe extern "C" fn(*mut SANE_Int, AuthCallback) -> SANE_Status,
-    pub exit: unsafe extern "C" fn(),
     pub get_devices: unsafe extern "C" fn(*mut *const *const SANE_Device, SANE_Bool) -> SANE_Status,
     pub open: unsafe extern "C" fn(*const c_char, *mut SANE_Handle) -> SANE_Status,
     pub close: unsafe extern "C" fn(SANE_Handle),
@@ -190,7 +191,6 @@ unsafe fn symbols(library: libloading::Library) -> Result<Api, libloading::Error
     }
     Ok(Api {
         init: symbol!("sane_init"),
-        exit: symbol!("sane_exit"),
         get_devices: symbol!("sane_get_devices"),
         open: symbol!("sane_open"),
         close: symbol!("sane_close"),

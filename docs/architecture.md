@@ -153,12 +153,15 @@ blocking: neither binding redesigns the core into an event-driven API.
 
 - **Loading.** `libsane.so.1` (then `libsane.so`) is opened with
   `libloading` the first time it is needed and never unloaded, because
-  backends such as sane-airscan start threads that can outlive
-  `sane_exit`. If it cannot be loaded, or lacks a SANE entry point, every
+  backends such as sane-airscan start threads that can outlive their own
+  use. SANE is started with `sane_init` once, by the first operation, and
+  `sane_exit` is never called: it unloads backends and the libraries they use
+  (curl, Kerberos, NSS), and cleanup those leave on a thread then runs after
+  their code is gone and crashes (issue #18). If it cannot be loaded, or lacks a SANE entry point, every
   call fails with `ErrorKind::SaneMissing` (Python `ScanError.code == "sane_missing"`),
   which is distinct from an empty scanner list.
 - **Threading.** SANE is not reentrant: each operation holds a global lock
-  from `sane_init` to `sane_exit` and runs on the calling thread. `cancel()`
+  while it uses SANE. `cancel()`
   sets a flag and calls `sane_cancel` on the open device (allowed
   asynchronously by the SANE standard), under a second lock that `close`
   also takes, so it never touches a closed handle.
