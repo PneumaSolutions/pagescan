@@ -165,7 +165,7 @@ pub fn load(names: &[&str]) -> Result<Api, String> {
         // dynamic linker's search path, is loaded; no path comes from the
         // scanner, the user or the environment beyond what the dynamic
         // linker itself honors.
-        let library = match unsafe { libloading::Library::new(name) } {
+        let library = match unsafe { libloading::Library::new(*name) } {
             Ok(library) => library,
             Err(e) => {
                 last = format!("{name}: {e}");
