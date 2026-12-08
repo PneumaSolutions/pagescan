@@ -75,6 +75,9 @@ pub enum PagescanStatus {
     FeederEmpty = 6,
     /// A feeder scan was refused because the scanner reports a paper jam.
     FeederJam = 7,
+    /// No scanner has this ID: it is off, asleep, not found yet, or its ID
+    /// changed. List scanners again and pick it under its new ID.
+    NotFound = 8,
 }
 
 /// What a progress callback is reporting.
@@ -176,6 +179,7 @@ fn status_of(error: &core::ScanError) -> PagescanStatus {
         core::ErrorKind::Cancelled => PagescanStatus::Cancelled,
         core::ErrorKind::FeederEmpty => PagescanStatus::FeederEmpty,
         core::ErrorKind::FeederJam => PagescanStatus::FeederJam,
+        core::ErrorKind::NotFound => PagescanStatus::NotFound,
         _ => PagescanStatus::Error,
     }
 }

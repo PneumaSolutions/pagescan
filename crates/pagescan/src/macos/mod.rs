@@ -1069,7 +1069,14 @@ impl Scan {
         let outcome = ScanOutcome {
             pages: vec![],
             delivered: self.delivered,
-            error: self.error.take().map(ScanError::new),
+            error: self.error.take().map(|message| {
+                let kind = if message == crate::NOT_FOUND {
+                    crate::ErrorKind::NotFound
+                } else {
+                    crate::ErrorKind::Other
+                };
+                ScanError::new(message).with_kind(kind)
+            }),
         };
         // The next scan may start from the Done handler.
         self.flag = None;

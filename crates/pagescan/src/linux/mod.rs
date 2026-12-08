@@ -186,11 +186,11 @@ impl<'a> Handle<'a> {
         // SAFETY: `name` is a valid C string and `raw` a valid out pointer.
         let status = unsafe { (api.open)(name.as_ptr(), &mut raw) };
         if status != ffi::STATUS_GOOD || raw.is_null() {
-            return Err(ScanError::new(if status == ffi::STATUS_INVAL {
-                crate::NOT_FOUND.into()
+            return Err(if status == ffi::STATUS_INVAL {
+                ScanError::new(crate::NOT_FOUND).with_kind(crate::ErrorKind::NotFound)
             } else {
-                ffi::explain(status)
-            }));
+                ScanError::new(ffi::explain(status))
+            });
         }
         Ok(Self { api, raw })
     }
