@@ -4,7 +4,40 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
-## [0.1.0] - Unreleased
+## [0.1.1] - 2026-12-08
+
+### Fixed
+
+- Linux: listing scanners no longer crashes the process with a segmentation
+  fault when the listing thread ends ([#18]). `sane_exit` unloaded the
+  backends and the libraries they use (curl, Kerberos, NSS), whose cleanup
+  then ran on that thread after their code was gone. On Debian's default
+  backends this crashed every time. SANE is now started once, by the first
+  operation, and never stopped, as long-running front ends do. The comment
+  at the top of `linux/mod.rs` now says listing runs on a thread of its own
+  ([#22]).
+
+### Added
+
+- A "scanner not found" error kind for a scanner that is off, asleep, not
+  found yet, or whose ID changed, so an app can list again and pick it under
+  its new ID without matching the message ([#19]): `ErrorKind::NotFound`,
+  Python `code="not_found"`, C `PAGESCAN_STATUS_NOT_FOUND`. Linux uses it for
+  `SANE_STATUS_INVAL` from `sane_open`, Windows for
+  `WIA_S_NO_DEVICE_AVAILABLE`, and macOS wherever it reported the scanner as
+  not found.
+- A Python wheel for Linux aarch64, which runs on a Raspberry Pi 4 or 5
+  ([#21]).
+- The Brother HL-L2380DW (network, sane-airscan) is listed as tested on
+  Linux ([#23]).
+
+### Changed
+
+- Dependencies: windows and windows-core 0.101, libloading 0.9, and
+  serde_json 1.0.157 (a build and test dependency) for its stack overflow
+  advisory.
+
+## [0.1.0] - 2026-12-03
 
 First public release.
 
@@ -247,4 +280,10 @@ Changes from the pre-release security review (see SECURITY_REVIEW.md):
 - Not yet tested: Windows arm64, USB scanners, and document feeders, duplex
   and cancelling on Windows.
 
+[0.1.1]: https://github.com/PneumaSolutions/pagescan/releases/tag/v0.1.1
 [0.1.0]: https://github.com/PneumaSolutions/pagescan/releases/tag/v0.1.0
+[#18]: https://github.com/PneumaSolutions/pagescan/issues/18
+[#19]: https://github.com/PneumaSolutions/pagescan/issues/19
+[#21]: https://github.com/PneumaSolutions/pagescan/issues/21
+[#22]: https://github.com/PneumaSolutions/pagescan/issues/22
+[#23]: https://github.com/PneumaSolutions/pagescan/issues/23
