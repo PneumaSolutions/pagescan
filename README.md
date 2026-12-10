@@ -46,6 +46,14 @@ Windows or Linux hardware: document feeders and duplex scanning, and on
 Windows, cancelling a scan in progress. Not yet tested anywhere: USB scanners. See [QA checklist](#qa-checklist). Bug
 reports with your scanner model are very welcome.
 
+**Document cameras.** pagescan supports flatbed and document-feeder scanners only.
+Document cameras, such as VFO's Pearl, are not supported. Windows sees them as
+video cameras rather than scanners, so they don't appear in the scanner list.
+Adding camera support would need a separate capture path plus page cleanup
+(cropping, straightening, glare), and we don't have the hardware to test it.
+If you have a document camera and want to add support, contributions are
+welcome; see [Contributing](#contributing).
+
 ## Install
 
 **Python 3.9 or newer:**
