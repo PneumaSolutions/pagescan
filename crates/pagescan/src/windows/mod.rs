@@ -1,10 +1,20 @@
 //! Windows backend: WIA 2.0, with a WIA 1.0 fallback in `wia1`.
 //!
+//! TWAIN data sources, behind the `twain` feature, are in `twain`.
+//!
 //! WIA 2.0 scanning. Every call runs on its own thread with a fresh
 //! multithreaded COM apartment, so callers never need to set up COM.
 mod pnp;
 mod stream;
+#[cfg(feature = "twain")]
+mod twain;
 mod wia1;
+
+/// TWAIN sources, as devices (the `twain` feature).
+#[cfg(feature = "twain")]
+pub fn twain_devices() -> std::result::Result<Vec<Device>, ScanError> {
+    twain::devices()
+}
 
 use crate::{
     ColorMode, Device, MAXIMUM_PAGE_BYTES, MAXIMUM_PAGES, Progress, ScanError, ScanOptions,
@@ -801,6 +811,10 @@ pub fn scan(
     mut progress: impl FnMut(Progress),
     on_page: Option<OnPage<'_>>,
 ) -> ScanOutcome {
+    #[cfg(feature = "twain")]
+    if twain::is_twain(&options.device) {
+        return twain::scan(options, stop, progress, on_page);
+    }
     let activity = Activity::new(options.timeout);
     let mut delivery = Pages::new(on_page).with_activity(activity.clone());
     // The scan's own flag is the current one from the start, so a cancel

@@ -515,12 +515,14 @@ pub fn devices() -> Result<Vec<Device>, ScanError> {
                 name,
                 sources,
                 error: None,
+                driver: crate::Driver::Sane,
             },
             Err(e) => Device {
                 id,
                 name,
                 sources: vec![],
                 error: Some(e.message),
+                driver: crate::Driver::Sane,
             },
         });
     }

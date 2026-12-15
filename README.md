@@ -11,7 +11,9 @@ anything that needs to get pages off a scanner.
 
 - **Windows:** WIA 2.0, with an automatic WIA 1.0 fallback. USB scanners
   and network scanners using Windows' built-in eSCL (AirScan) driver both
-  work. No .NET, TWAIN or extra drivers beyond the scanner's own.
+  work. No .NET, TWAIN or extra drivers beyond the scanner's own. TWAIN
+  data sources are an opt-in, untested feature (see
+  [TWAIN on Windows](#twain-on-windows-the-twain-feature-untested)).
 - **macOS:** ImageCaptureCore, the framework behind Image Capture and
   Preview. It covers USB, shared and Bonjour (network/AirScan) scanners.
 - **Linux:** SANE, loaded at run time (no build-time dependency). Any SANE
@@ -535,6 +537,40 @@ GUI app's window events, so a GUI app should set `ScanOptions::app_events`:
 pending AppKit events are then dispatched while the scan waits, so the app
 responds and its Stop button can call `cancel()` (its handlers must not
 start another scan meanwhile).
+
+### TWAIN on Windows (the `twain` feature, untested)
+
+**This is untested: it has never been run against a TWAIN driver or a
+scanner.** It compiles, and its pure parts have unit tests. Reports from
+anyone with a TWAIN scanner are very welcome.
+
+Some Windows scanners have a working TWAIN driver and a WIA driver that is
+missing, limited or broken. The `twain` Cargo feature, off by default,
+adds `list_twain_scanners()`, which lists the TWAIN data sources installed
+for the 64-bit TWAIN Data Source Manager. Their IDs start with `twain:`,
+and `scan` and `start_scan` take them like any other device ID:
+
+```toml
+[dependencies]
+pagescan = { version = "0.1", features = ["twain"] }
+```
+
+- Only Windows x64 with the 64-bit `TWAINDSM.dll` installed in System32
+  (most TWAIN drivers install it). Without it the list is empty; there is
+  no error.
+- One page from the flatbed, without the driver's own window. A feeder or
+  two-sided scan is refused, and so is a driver that can only scan with its
+  window showing.
+- Two TWAIN data sources with the same name are listed once, with no
+  sources and an error saying why, since they cannot be told apart.
+- The driver's code runs inside your process, on a thread of its own. A
+  driver that stops responding is given up on, as for WIA; one that crashes
+  takes the process with it.
+- A scanner with both drivers is in both lists, under similar names.
+  `Device::driver` (`"wia"` or `"twain"`; also in Python as
+  `Device.driver` and in C as `pagescan_devices_driver`) says which is
+  which, so an app can label the two rows.
+- The Python and C bindings do not list TWAIN sources yet.
 
 ## Troubleshooting
 

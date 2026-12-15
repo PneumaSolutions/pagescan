@@ -47,6 +47,10 @@ class Device:
     sources: list[Source]
     error: Optional[str]
     """Why the sources could not be read, or None."""
+    driver: str
+    """How the scanner is reached: ``"wia"``, ``"twain"``, ``"imagecapture"``
+    or ``"sane"``. New values may be added. One scanner can be listed once for
+    each driver it has, so an app can say which row is which."""
 
 class Page:
     """One scanned page, decoded."""

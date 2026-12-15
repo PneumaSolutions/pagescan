@@ -278,6 +278,7 @@ struct DeviceInfo {
     id: CString,
     name: CString,
     error: Option<CString>,
+    driver: CString,
     sources: Vec<SourceInfo>,
 }
 
@@ -317,6 +318,7 @@ pub unsafe extern "C" fn pagescan_list_scanners(out: *mut *mut PagescanDevices) 
                 id: c_string(&d.id),
                 name: c_string(&d.name),
                 error: d.error.as_deref().map(c_string),
+                driver: c_string(d.driver.code()),
                 sources: d
                     .sources
                     .into_iter()
@@ -393,6 +395,20 @@ pub unsafe extern "C" fn pagescan_devices_error(
         device(devices, index)
             .and_then(|d| d.error.as_ref())
             .map_or(ptr::null(), |e| e.as_ptr())
+    })
+}
+
+/// How the scanner is reached: "wia", "twain", "imagecapture" or "sane"
+/// (new values may be added). One scanner can be listed once for each driver
+/// it has, so an app can say which entry is which. Borrowed from the list.
+/// NULL if `index` is out of range.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_devices_driver(
+    devices: *const PagescanDevices,
+    index: usize,
+) -> *const c_char {
+    guard(ptr::null(), || {
+        device(devices, index).map_or(ptr::null(), |d| d.driver.as_ptr())
     })
 }
 

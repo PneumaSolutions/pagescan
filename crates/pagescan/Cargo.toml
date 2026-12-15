@@ -19,8 +19,19 @@ targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-
 name = "pagescan"
 path = "src/lib.rs"
 
+[features]
+# Windows TWAIN data sources: `list_twain_scanners`, and `twain:` device IDs
+# in `scan` and `start_scan`. Off by default, and untested on hardware (see
+# the README). It needs no new crate, only more of the `windows` crate.
+twain = [
+    "windows/Win32_Globalization",
+    "windows/Win32_System_LibraryLoader",
+    "windows/Win32_System_Memory",
+    "windows/Win32_UI_WindowsAndMessaging",
+]
+
 [dependencies]
-serde = { version = "1", features = ["derive"] }
+serde ={ version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png"] }
 
 [target.'cfg(windows)'.dependencies]
