@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.2] - 2026-12-15
 
 ### Added
 
@@ -15,7 +15,12 @@ uses [Semantic Versioning](https://semver.org/).
   `PAGESCAN_SOURCE_CAMERA`), and `scan` and `start_scan` take one picture
   from one, once its picture has settled. The camera is kept running for a
   minute for the next page; `close_cameras` stops it sooner. macOS and Linux
-  list no cameras yet.
+  list no cameras yet ([#36]). Tested with a PEARL on Windows, inside
+  Paperback.
+
+### Changed
+
+- Dependencies: serde 1.0.230, as 1.0.229 was yanked.
 
 ## [0.1.1] - 2026-12-08
 
@@ -293,6 +298,7 @@ Changes from the pre-release security review (see SECURITY_REVIEW.md):
 - Not yet tested: Windows arm64, USB scanners, and document feeders, duplex
   and cancelling on Windows.
 
+[0.1.2]: https://github.com/PneumaSolutions/pagescan/releases/tag/v0.1.2
 [0.1.1]: https://github.com/PneumaSolutions/pagescan/releases/tag/v0.1.1
 [0.1.0]: https://github.com/PneumaSolutions/pagescan/releases/tag/v0.1.0
 [#18]: https://github.com/PneumaSolutions/pagescan/issues/18
@@ -300,3 +306,4 @@ Changes from the pre-release security review (see SECURITY_REVIEW.md):
 [#21]: https://github.com/PneumaSolutions/pagescan/issues/21
 [#22]: https://github.com/PneumaSolutions/pagescan/issues/22
 [#23]: https://github.com/PneumaSolutions/pagescan/issues/23
+[#36]: https://github.com/PneumaSolutions/pagescan/pull/36
