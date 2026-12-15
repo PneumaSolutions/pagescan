@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `Device::driver`: how a scanner is reached (`wia`, `twain`,
+  `imagecapture` or `sane`), so an app can tell apart two entries for one
+  scanner. Python `Device.driver`, C `pagescan_devices_driver`. JSON
+  written without it still reads, as the platform's own driver.
+- Windows, untested: TWAIN data sources, behind the `twain` Cargo feature
+  (off by default). `list_twain_scanners()` lists them with `twain:` IDs,
+  and `scan`/`start_scan` take those IDs: one page from the flatbed, with no
+  driver window, on a thread of its own. Not yet run against any TWAIN
+  driver or scanner, and not in the Python or C bindings yet ([#35]).
+
 ## [0.1.1] - 2026-12-08
 
 ### Fixed
@@ -287,3 +301,4 @@ Changes from the pre-release security review (see SECURITY_REVIEW.md):
 [#21]: https://github.com/PneumaSolutions/pagescan/issues/21
 [#22]: https://github.com/PneumaSolutions/pagescan/issues/22
 [#23]: https://github.com/PneumaSolutions/pagescan/issues/23
+[#35]: https://github.com/PneumaSolutions/pagescan/issues/35

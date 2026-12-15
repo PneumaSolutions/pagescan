@@ -212,6 +212,12 @@ const char *pagescan_devices_name(const struct PagescanDevices *devices, size_t 
 // `index` is out of range). Borrowed from the list.
 const char *pagescan_devices_error(const struct PagescanDevices *devices, size_t index);
 
+// How the scanner is reached: "wia", "twain", "imagecapture" or "sane"
+// (new values may be added). One scanner can be listed once for each driver
+// it has, so an app can say which entry is which. Borrowed from the list.
+// NULL if `index` is out of range.
+const char *pagescan_devices_driver(const struct PagescanDevices *devices, size_t index);
+
 // How many sources the scanner has (0 if out of range).
 size_t pagescan_devices_source_count(const struct PagescanDevices *devices, size_t index);
 

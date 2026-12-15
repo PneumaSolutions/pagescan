@@ -115,6 +115,9 @@ struct Device {
     /// Why the sources could not be read, or `None`.
     #[pyo3(get)]
     error: Option<String>,
+    /// How the scanner is reached: "wia", "twain", "imagecapture" or "sane".
+    #[pyo3(get)]
+    driver: &'static str,
     sources: Vec<Source>,
 }
 
@@ -144,6 +147,7 @@ impl From<core::Device> for Device {
             id: device.id,
             name: device.name,
             error: device.error,
+            driver: device.driver.code(),
             sources: device
                 .sources
                 .into_iter()

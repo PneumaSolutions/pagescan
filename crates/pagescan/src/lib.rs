@@ -6,7 +6,9 @@
 //! * [`scan`] captures one or more pages and returns them as decoded images.
 //! * [`output::save`] writes pages to a folder as PNG, JPEG or a single PDF.
 //!
-//! Backends: Windows uses WIA 2.0 with a WIA 1.0 fallback (`src/windows`).
+//! Backends: Windows uses WIA 2.0 with a WIA 1.0 fallback (`src/windows`),
+//! and with the `twain` feature (off by default, untested on hardware) also
+//! TWAIN data sources, listed by [`list_twain_scanners`].
 //! macOS uses ImageCaptureCore (`src/macos`). Linux uses SANE (`src/linux`), loaded at run time, so there is
 //! no build-time dependency on it; when it is not installed, calls fail with
 //! [`ErrorKind::SaneMissing`]. On macOS, call [`scan`] from the main thread: it pumps the main
@@ -82,6 +84,12 @@ pub struct Device {
     /// Why sources could not be read, if they could not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// How the scanner is reached. One scanner can be listed once for each
+    /// driver it has (on Windows, WIA and the maker's TWAIN driver), so an
+    /// app can say which is which instead of showing two rows that look
+    /// the same.
+    #[serde(default = "Driver::native")]
+    pub driver: Driver,
 }
 
 impl Device {
@@ -92,6 +100,49 @@ impl Device {
             name: name.into(),
             sources,
             error: None,
+            driver: Driver::native(),
+        }
+    }
+}
+
+/// The kind of driver a [`Device`] is reached through. New kinds may be
+/// added.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum Driver {
+    /// Windows Image Acquisition (2.0, or the 1.0 fallback).
+    Wia,
+    /// A TWAIN data source on Windows (the `twain` feature; see
+    /// [`list_twain_scanners`]).
+    Twain,
+    /// macOS ImageCaptureCore.
+    ImageCapture,
+    /// SANE.
+    Sane,
+}
+
+impl Driver {
+    /// The driver [`list_scanners`] uses on this platform.
+    pub const fn native() -> Self {
+        if cfg!(windows) {
+            Self::Wia
+        } else if cfg!(target_os = "macos") {
+            Self::ImageCapture
+        } else {
+            Self::Sane
+        }
+    }
+
+    /// A stable, machine-readable name: `wia`, `twain`, `imagecapture` or
+    /// `sane` (the Python bindings' `Device.driver`, and C's
+    /// `pagescan_devices_driver`).
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Wia => "wia",
+            Self::Twain => "twain",
+            Self::ImageCapture => "imagecapture",
+            Self::Sane => "sane",
         }
     }
 }
@@ -496,6 +547,36 @@ pub fn list_scanners() -> Result<Vec<Device>, ScanError> {
     }
 }
 
+/// List TWAIN data sources (Windows), each as a [`Device`] with one flatbed
+/// source, an ID that starts with `twain:` and [`Driver::Twain`]. Pass such
+/// an ID to [`scan`] or [`start_scan`] as for any other device.
+///
+/// **Untested on real hardware**: no TWAIN driver or scanner has been used
+/// with this yet. Only with the `twain` feature, which is off by default.
+///
+/// It is kept apart from [`list_scanners`], so an app asks for TWAIN on
+/// purpose. A scanner with both a WIA and a TWAIN driver then appears in
+/// both lists, under similar names; [`Device::driver`] tells them apart.
+/// TWAIN scans are one page from the flatbed, without the driver's window;
+/// a feeder or two-sided scan is refused. Vendor TWAIN code runs inside this
+/// process, on a thread of its own: a driver that stops responding is given
+/// up on as for WIA (see [`stuck_driver_threads`]), but one that crashes
+/// takes the process with it.
+///
+/// Returns an empty list when the 64-bit TWAIN Data Source Manager
+/// (`TWAINDSM.dll`) is not installed, and on macOS and Linux.
+#[cfg(feature = "twain")]
+pub fn list_twain_scanners() -> Result<Vec<Device>, ScanError> {
+    #[cfg(windows)]
+    {
+        wia::twain_devices()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(vec![])
+    }
+}
+
 /// Scan pages. `progress` is called on the calling thread while the scan runs.
 /// Every page is kept in the returned [`ScanOutcome`].
 pub fn scan(options: &ScanOptions, progress: impl FnMut(Progress)) -> ScanOutcome {
@@ -675,11 +756,27 @@ mod tests {
                 duplex: false,
             }],
             error: None,
+            driver: Driver::Wia,
         };
         assert_eq!(
             serde_json::to_string(&device).unwrap(),
-            r#"{"id":"d","name":"n","sources":[{"id":"flatbed","kind":"flatbed","duplex":false}]}"#
+            r#"{"id":"d","name":"n","sources":[{"id":"flatbed","kind":"flatbed","duplex":false}],"driver":"wia"}"#
         );
+        // JSON written before `driver` existed still reads, as this
+        // platform's own driver.
+        let old: Device = serde_json::from_str(r#"{"id":"d","name":"n","sources":[]}"#).unwrap();
+        assert_eq!(old.driver, Driver::native());
+        for driver in [
+            Driver::Wia,
+            Driver::Twain,
+            Driver::ImageCapture,
+            Driver::Sane,
+        ] {
+            assert_eq!(
+                serde_json::to_string(&driver).unwrap(),
+                format!("\"{}\"", driver.code())
+            );
+        }
     }
 
     #[test]
@@ -689,6 +786,7 @@ mod tests {
             name: "line\nbreak\u{0}\u{1b}[31m\u{2028}".into(),
             sources: vec![],
             error: Some("</script>\"}".into()),
+            driver: Driver::native(),
         };
         let text = serde_json::to_string(&device).unwrap();
         // One line, no raw control characters, and it round-trips exactly.

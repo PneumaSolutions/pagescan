@@ -744,6 +744,7 @@ fn devices_on_main_thread(app_events: bool) -> Result<Vec<Device>, ScanError> {
             name: device_name(scanner),
             sources,
             error,
+            driver: crate::Driver::ImageCapture,
         });
     }
     Ok(result)
