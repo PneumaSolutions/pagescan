@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Document cameras on Windows, through DirectShow, such as Freedom
+  Scientific's PEARL through its bridge ("PEARL Proxy"), and webcams.
+  `list_cameras` lists them apart from scanners, each with one source of the
+  new kind `SourceKind::Camera` (Python `"camera"`, C
+  `PAGESCAN_SOURCE_CAMERA`), and `scan` and `start_scan` take one picture
+  from one, once its picture has settled. The camera is kept running for a
+  minute for the next page; `close_cameras` stops it sooner. macOS and Linux
+  list no cameras yet.
+
 ## [0.1.1] - 2026-12-08
 
 ### Fixed

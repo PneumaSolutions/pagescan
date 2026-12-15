@@ -27,7 +27,13 @@ pub(crate) mod listing;
 pub(crate) mod main_hop;
 pub mod output;
 pub mod pdf;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod rawvideo;
 pub mod resolution;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod settle;
 #[cfg(any(windows, target_os = "linux", test))]
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub(crate) mod worker;

@@ -5,6 +5,8 @@
 //! * [`list_scanners`] finds scanners and their sources (flatbed, feeder).
 //! * [`scan`] captures one or more pages and returns them as decoded images.
 //! * [`output::save`] writes pages to a folder as PNG, JPEG or a single PDF.
+//! * [`list_cameras`] finds document cameras (Windows only, for now), which
+//!   [`scan`] and [`start_scan`] use like scanners: each scan is one picture.
 //!
 //! Backends: Windows uses WIA 2.0 with a WIA 1.0 fallback (`src/windows`).
 //! macOS uses ImageCaptureCore (`src/macos`). Linux uses SANE (`src/linux`), loaded at run time, so there is
@@ -125,6 +127,9 @@ impl Source {
 pub enum SourceKind {
     Flatbed,
     Feeder,
+    /// A document camera, as [`list_cameras`] lists them. Each scan from it
+    /// is one picture, taken once the camera's picture has settled.
+    Camera,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Default)]
@@ -496,6 +501,42 @@ pub fn list_scanners() -> Result<Vec<Device>, ScanError> {
     }
 }
 
+/// List document cameras, and other cameras a page can be held under: any
+/// camera Windows lists for video, such as Freedom Scientific's PEARL through
+/// its DirectShow bridge (listed as "PEARL Proxy"), and webcams. Each has one
+/// source, of kind [`SourceKind::Camera`]. They are not in
+/// [`list_scanners`], so that programs that only want scanners don't get
+/// webcams.
+///
+/// A scan from a camera ([`scan`], [`start_scan`]) is one picture. It waits
+/// for the camera's picture to be lit and to stop changing, since a camera
+/// sends black or stand-in pictures for its first seconds and then adjusts
+/// its exposure and focus: about five seconds for the PEARL. The camera is
+/// then kept running for a minute, so the next page is quicker; call
+/// [`close_cameras`] to stop it sooner, for instance when the program's
+/// scanning window closes. The DPI asked for is ignored: a camera's picture
+/// is what it is.
+///
+/// Windows only for now; elsewhere the list is empty.
+pub fn list_cameras() -> Result<Vec<Device>, ScanError> {
+    #[cfg(windows)]
+    {
+        wia::camera::devices()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+/// Stop a camera kept running since the last scan from it, so its light goes
+/// off and other programs can use it. Does nothing when no camera is
+/// running, and does not wait.
+pub fn close_cameras() {
+    #[cfg(windows)]
+    wia::camera::close();
+}
+
 /// Scan pages. `progress` is called on the calling thread while the scan runs.
 /// Every page is kept in the returned [`ScanOutcome`].
 pub fn scan(options: &ScanOptions, progress: impl FnMut(Progress)) -> ScanOutcome {
@@ -572,7 +613,11 @@ fn run_engine(
 ) -> ScanOutcome {
     #[cfg(windows)]
     {
-        wia::scan(options, flag, progress, on_page)
+        if wia::camera::is_camera(&options.device) {
+            wia::camera::scan(options, flag, progress, on_page)
+        } else {
+            wia::scan(options, flag, progress, on_page)
+        }
     }
     #[cfg(target_os = "linux")]
     {

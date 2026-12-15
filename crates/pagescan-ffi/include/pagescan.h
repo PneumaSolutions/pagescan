@@ -59,6 +59,10 @@
 // later version. Not accepted by [`pagescan_options_set_source`].
 #define PAGESCAN_SOURCE_UNKNOWN 4
 
+// A document camera's one source, as [`pagescan_list_cameras`] lists them.
+// Scan from it with `PAGESCAN_SOURCE_AUTO`.
+#define PAGESCAN_SOURCE_CAMERA 5
+
 // Color modes: [`pagescan_options_set_color`].
 #define PAGESCAN_COLOR_COLOR 0
 
@@ -195,6 +199,20 @@ uint32_t pagescan_version_number(void);
 // free with [`pagescan_devices_free`].
 enum PagescanStatus pagescan_list_scanners(struct PagescanDevices **out);
 
+// Find document cameras: any camera Windows lists for video, such as
+// Freedom Scientific's PEARL through its bridge ("PEARL Proxy"). Each has
+// one source, of kind `PAGESCAN_SOURCE_CAMERA`; scanning from it takes one
+// picture, once the camera's picture has settled, and keeps the camera
+// running for a minute for the next page (see [`pagescan_close_cameras`]).
+// Windows only for now: elsewhere the list is empty. Blocks, so call it from
+// a worker thread. On `PAGESCAN_STATUS_OK`, `*out` is a handle to free with
+// [`pagescan_devices_free`].
+enum PagescanStatus pagescan_list_cameras(struct PagescanDevices **out);
+
+// Stop a camera kept running since the last scan from it, so its light goes
+// off and other programs can use it. Does not wait.
+void pagescan_close_cameras(void);
+
 // Release a device list and every string borrowed from it. NULL is fine.
 void pagescan_devices_free(struct PagescanDevices *devices);
 
@@ -221,9 +239,9 @@ const char *pagescan_devices_source_id(const struct PagescanDevices *devices,
                                        size_t index,
                                        size_t source_index);
 
-// A source's kind: `PAGESCAN_SOURCE_FLATBED`, `PAGESCAN_SOURCE_FEEDER`, or
-// `PAGESCAN_SOURCE_UNKNOWN` for a kind this version does not know (-1 if out
-// of range).
+// A source's kind: `PAGESCAN_SOURCE_FLATBED`, `PAGESCAN_SOURCE_FEEDER`,
+// `PAGESCAN_SOURCE_CAMERA`, or `PAGESCAN_SOURCE_UNKNOWN` for a kind this
+// version does not know (-1 if out of range).
 int32_t pagescan_devices_source_kind(const struct PagescanDevices *devices,
                                      size_t index,
                                      size_t source_index);

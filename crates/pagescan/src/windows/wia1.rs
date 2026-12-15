@@ -155,6 +155,8 @@ fn kind_id(kind: SourceKind) -> &'static str {
     match kind {
         SourceKind::Flatbed => "flatbed",
         SourceKind::Feeder => "feeder",
+        // WIA lists no cameras; they have a listing of their own.
+        SourceKind::Camera => "camera",
     }
 }
 
