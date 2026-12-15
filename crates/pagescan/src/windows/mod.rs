@@ -2,6 +2,7 @@
 //!
 //! WIA 2.0 scanning. Every call runs on its own thread with a fresh
 //! multithreaded COM apartment, so callers never need to set up COM.
+pub(crate) mod camera;
 mod pnp;
 mod stream;
 mod wia1;

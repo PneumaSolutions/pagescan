@@ -104,6 +104,9 @@ pub const PAGESCAN_SOURCE_ID: i32 = 3;
 /// What [`pagescan_devices_source_kind`] reports for a source kind added in a
 /// later version. Not accepted by [`pagescan_options_set_source`].
 pub const PAGESCAN_SOURCE_UNKNOWN: i32 = 4;
+/// A document camera's one source, as [`pagescan_list_cameras`] lists them.
+/// Scan from it with `PAGESCAN_SOURCE_AUTO`.
+pub const PAGESCAN_SOURCE_CAMERA: i32 = 5;
 /// Color modes: [`pagescan_options_set_color`].
 pub const PAGESCAN_COLOR_COLOR: i32 = 0;
 pub const PAGESCAN_COLOR_GRAY: i32 = 1;
@@ -307,35 +310,75 @@ pub unsafe extern "C" fn pagescan_list_scanners(out: *mut *mut PagescanDevices) 
         }
         // SAFETY: `out` is non-NULL and writable, by contract.
         unsafe { *out = ptr::null_mut() };
-        let found = match core::list_scanners() {
-            Ok(found) => found,
-            Err(e) => return scan_failure(&e),
-        };
-        let devices = found
-            .into_iter()
-            .map(|d| DeviceInfo {
-                id: c_string(&d.id),
-                name: c_string(&d.name),
-                error: d.error.as_deref().map(c_string),
-                sources: d
-                    .sources
-                    .into_iter()
-                    .map(|s| SourceInfo {
-                        id: c_string(&s.id),
-                        kind: match s.kind {
-                            core::SourceKind::Flatbed => PAGESCAN_SOURCE_FLATBED,
-                            core::SourceKind::Feeder => PAGESCAN_SOURCE_FEEDER,
-                            _ => PAGESCAN_SOURCE_UNKNOWN,
-                        },
-                        duplex: s.duplex,
-                    })
-                    .collect(),
-            })
-            .collect();
-        // SAFETY: as above.
-        unsafe { *out = Box::into_raw(Box::new(PagescanDevices { devices })) };
-        PagescanStatus::Ok
+        match core::list_scanners() {
+            Ok(found) => {
+                // SAFETY: as above.
+                unsafe { *out = into_handle(found) };
+                PagescanStatus::Ok
+            }
+            Err(e) => scan_failure(&e),
+        }
     })
+}
+
+/// Find document cameras: any camera Windows lists for video, such as
+/// Freedom Scientific's PEARL through its bridge ("PEARL Proxy"). Each has
+/// one source, of kind `PAGESCAN_SOURCE_CAMERA`; scanning from it takes one
+/// picture, once the camera's picture has settled, and keeps the camera
+/// running for a minute for the next page (see [`pagescan_close_cameras`]).
+/// Windows only for now: elsewhere the list is empty. Blocks, so call it from
+/// a worker thread. On `PAGESCAN_STATUS_OK`, `*out` is a handle to free with
+/// [`pagescan_devices_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pagescan_list_cameras(out: *mut *mut PagescanDevices) -> PagescanStatus {
+    guard_status(|| {
+        if out.is_null() {
+            return fail(PagescanStatus::InvalidArgument, "out is NULL.");
+        }
+        // SAFETY: `out` is non-NULL and writable, by contract.
+        unsafe { *out = ptr::null_mut() };
+        match core::list_cameras() {
+            Ok(found) => {
+                // SAFETY: as above.
+                unsafe { *out = into_handle(found) };
+                PagescanStatus::Ok
+            }
+            Err(e) => scan_failure(&e),
+        }
+    })
+}
+
+/// Stop a camera kept running since the last scan from it, so its light goes
+/// off and other programs can use it. Does not wait.
+#[unsafe(no_mangle)]
+pub extern "C" fn pagescan_close_cameras() {
+    guard((), core::close_cameras);
+}
+
+fn into_handle(found: Vec<core::Device>) -> *mut PagescanDevices {
+    let devices = found
+        .into_iter()
+        .map(|d| DeviceInfo {
+            id: c_string(&d.id),
+            name: c_string(&d.name),
+            error: d.error.as_deref().map(c_string),
+            sources: d
+                .sources
+                .into_iter()
+                .map(|s| SourceInfo {
+                    id: c_string(&s.id),
+                    kind: match s.kind {
+                        core::SourceKind::Flatbed => PAGESCAN_SOURCE_FLATBED,
+                        core::SourceKind::Feeder => PAGESCAN_SOURCE_FEEDER,
+                        core::SourceKind::Camera => PAGESCAN_SOURCE_CAMERA,
+                        _ => PAGESCAN_SOURCE_UNKNOWN,
+                    },
+                    duplex: s.duplex,
+                })
+                .collect(),
+        })
+        .collect();
+    Box::into_raw(Box::new(PagescanDevices { devices }))
 }
 
 /// Release a device list and every string borrowed from it. NULL is fine.
@@ -426,9 +469,9 @@ pub unsafe extern "C" fn pagescan_devices_source_id(
     })
 }
 
-/// A source's kind: `PAGESCAN_SOURCE_FLATBED`, `PAGESCAN_SOURCE_FEEDER`, or
-/// `PAGESCAN_SOURCE_UNKNOWN` for a kind this version does not know (-1 if out
-/// of range).
+/// A source's kind: `PAGESCAN_SOURCE_FLATBED`, `PAGESCAN_SOURCE_FEEDER`,
+/// `PAGESCAN_SOURCE_CAMERA`, or `PAGESCAN_SOURCE_UNKNOWN` for a kind this
+/// version does not know (-1 if out of range).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pagescan_devices_source_kind(
     devices: *const PagescanDevices,

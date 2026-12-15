@@ -134,6 +134,7 @@ fn kind_name(kind: core::SourceKind) -> &'static str {
     match kind {
         core::SourceKind::Flatbed => "flatbed",
         core::SourceKind::Feeder => "feeder",
+        core::SourceKind::Camera => "camera",
         _ => "unknown",
     }
 }
@@ -479,6 +480,22 @@ fn cancel() {
     core::cancel();
 }
 
+/// Document cameras, each with one source of kind "camera". Windows only for
+/// now: elsewhere the list is empty.
+#[pyfunction]
+fn list_cameras(py: Python<'_>) -> PyResult<Vec<Device>> {
+    match py.detach(core::list_cameras) {
+        Ok(devices) => Ok(devices.into_iter().map(Device::from).collect()),
+        Err(e) => Err(scan_error(py, e, Vec::new(), 0)),
+    }
+}
+
+/// Stop a camera kept running since the last scan from it. Does not wait.
+#[pyfunction]
+fn close_cameras() {
+    core::close_cameras();
+}
+
 /// Threads still stuck inside a scanner driver that a call gave up on. A
 /// program about to exit should not wait for them.
 #[pyfunction]
@@ -787,6 +804,8 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("SaneMissingError", py.get_type::<SaneMissingError>())?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(list_scanners, m)?)?;
+    m.add_function(wrap_pyfunction!(list_cameras, m)?)?;
+    m.add_function(wrap_pyfunction!(close_cameras, m)?)?;
     m.add_function(wrap_pyfunction!(scan, m)?)?;
     m.add_function(wrap_pyfunction!(start_scan, m)?)?;
     m.add_function(wrap_pyfunction!(_stop_running, m)?)?;

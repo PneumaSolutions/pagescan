@@ -38,7 +38,7 @@ class SaneMissingError(ScanError):
 
 class Source:
     id: str
-    kind: Literal["flatbed", "feeder", "unknown"]
+    kind: Literal["flatbed", "feeder", "camera", "unknown"]
     duplex: bool
 
 class Device:
@@ -179,6 +179,19 @@ def start_scan(
     once. Failures that come later (unknown device, scanner not answering)
     arrive in the ``done`` event. The other arguments are those of ``scan()``.
     """
+
+def list_cameras() -> list[Device]:
+    """List document cameras, such as Freedom Scientific's PEARL through its
+    bridge ("PEARL Proxy"), and webcams. Each has one source, of kind
+    ``"camera"``. Scanning from one takes a single picture, once the camera's
+    picture has settled (about five seconds the first time), and keeps the
+    camera running for a minute, ready for the next page. Windows only for
+    now: elsewhere the list is empty. Blocks; releases the GIL.
+    """
+
+def close_cameras() -> None:
+    """Stop a camera kept running since the last scan from it, so its light
+    goes off and other programs can use it. Does not wait."""
 
 def cancel() -> None:
     """Ask the running scan to stop; finished pages are kept. Any thread.

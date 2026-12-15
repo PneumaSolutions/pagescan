@@ -46,6 +46,31 @@ Windows or Linux hardware: document feeders and duplex scanning, and on
 Windows, cancelling a scan in progress. Not yet tested anywhere: USB scanners. See [QA checklist](#qa-checklist). Bug
 reports with your scanner model are very welcome.
 
+## Document cameras
+
+On Windows, pagescan also takes pictures with document cameras, and with
+any other camera Windows lists for video. Freedom Scientific's PEARL works
+through Freedom Scientific's free DirectShow bridge, which lists it as
+"PEARL Proxy". Cameras are listed apart from scanners, by `list_cameras()`
+(Python and Rust) or `pagescan_list_cameras` (C), so a program that only
+wants scanners doesn't get webcams. Each camera has one source, of kind
+`camera`, and is scanned from like a flatbed:
+
+- Each scan is one picture. It is taken once the camera's picture is lit
+  and has stopped changing, since a camera sends black or stand-in
+  pictures for its first seconds and then adjusts its exposure and focus.
+  The PEARL took about five seconds.
+- The camera is then kept running for a minute, so the next page is
+  quicker. `close_cameras()` stops it sooner, for instance when the
+  program's scanning window closes.
+- The DPI asked for is ignored: the picture is the camera's largest. The
+  PEARL's bridge gives 960 x 1280, which Windows' OCR reads well once the
+  picture is brightened and enlarged; pagescan leaves that to the program,
+  and gives the picture as the camera took it.
+
+Tested with a PEARL through its bridge (version 1.0.1057.101), and with
+video files standing in for a camera. macOS and Linux list no cameras yet.
+
 ## Install
 
 **Python 3.9 or newer:**
@@ -110,7 +135,7 @@ print("Scanned", result.page_count, "page(s):", paths)
 The whole API is in [the type stubs](https://github.com/PneumaSolutions/pagescan/blob/main/crates/pagescan-py/python/pagescan/__init__.pyi):
 
 - `list_scanners() -> list[Device]`. A `Device` has `id`, `name`, `sources`
-  (each with `id`, `kind` of `"flatbed"`, `"feeder"` or `"unknown"`, and `duplex`) and
+  (each with `id`, `kind` of `"flatbed"`, `"feeder"`, `"camera"` or `"unknown"`, and `duplex`) and
   `error`.
 - `scan(device_id, *, source="auto", dpi=300, color="color", duplex=False,
   timeout=900.0, app_events=False, on_page=None, on_progress=None)` returns a
@@ -122,6 +147,10 @@ The whole API is in [the type stubs](https://github.com/PneumaSolutions/pagescan
   `on_progress(event)` gets a `Progress` with `kind` (`"percent"`,
   `"page_done"` or `"receiving"`) and `value`. `"receiving"` means data is
   arriving for a page whose size the scanner did not give.
+- `list_cameras() -> list[Device]` lists document cameras (Windows only, for
+  now), each with one source of kind `"camera"`; scan from one like any
+  device. `close_cameras()` stops a camera kept running for the next page.
+  See [Document cameras](#document-cameras).
 - `cancel()` stops the running scan from any thread. Pages finished so far
   are kept.
 - `save(pages, directory, *, format="png", prefix=None, dpi=300)` writes
